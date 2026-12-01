@@ -603,6 +603,7 @@ __hidden void class_init_task(struct task_ctx *tctx, struct task_struct *p, u64 
 extern const volatile s64 cpuperf_lvl;
 
 __hidden void cpuperf_init(void);
+__hidden void cpuperf_refresh(u64 now, bool is_init);
 __hidden void __cpuperf_on_tick(struct task_struct *p, u64 now,
 				bool max_floor);
 __hidden void __cpuperf_on_running(s32 cpu, u64 now, bool max_floor);

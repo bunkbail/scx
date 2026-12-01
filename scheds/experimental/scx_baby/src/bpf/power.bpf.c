@@ -7,8 +7,15 @@
  * the request suppression that keeps the platform's iowait boost
  * latched. The ledger is one cache line per CPU in .bss; the callbacks
  * only report the lifecycle points of a CPU.
+ *
+ * The ledger only runs where schedutil owns the CPU's update hook: the
+ * per-CPU cap is read from a governor that consumes the level this
+ * module requests, so a platform driven by HWP or by another governor
+ * leaves the whole ledger inert instead of scaling a level nobody
+ * reads.
  */
 #include "baby.bpf.h"
+#include <scx/percpu.bpf.h>
 
 /*
  * The CPU frequency performance level, declared in baby.bpf.h and
@@ -66,13 +73,22 @@ struct cpu_perf {
 	 */
 	u16 perf_req;
 	/*
-	 * The CPU's highest performance level, read once at init. Zero
-	 * means the platform has no cpufreq (or the CPU is offline) and
-	 * the whole ledger stays inert for it.
+	 * The CPU's highest performance level, or zero while the CPU is
+	 * not governed by schedutil. Zero keeps the whole ledger inert
+	 * for the CPU; the refresh moves it off zero when the governor
+	 * changes under a running scheduler.
 	 */
 	u16 cap;
+	/*
+	 * The cap perf_req_norm was last scaled by. The refresh writes
+	 * cap from the timer, which cannot re-scale a request, so the
+	 * next local event compares this against cap and re-scales the
+	 * target once; keeping them equal in steady state leaves the
+	 * request suppression alone.
+	 */
+	u16 last_cap;
 	/* Pad to the line so no two CPUs share one. */
-	u8 __pad[32];
+	u8 __pad[30];
 };
 
 _Static_assert(sizeof(struct cpu_perf) == 64, "one line per CPU");
@@ -105,53 +121,203 @@ static __always_inline u64 cpuperf_window_ns(void)
 }
 
 /*
+ * The governor that matched "schedutil", cached so a CPU under it costs
+ * one pointer comparison rather than a string read per refresh. A
+ * kernel has exactly one schedutil governor instance.
+ */
+static struct cpufreq_governor *schedutil_gov;
+
+/*
+ * The CPU's performance cap when schedutil governs it, zero otherwise.
+ *
+ * One cached result decides whether the ledger runs at all for a CPU: a
+ * governor that does not read the level this module requests would
+ * otherwise sit under a request nobody consumes, and every callback
+ * would spend the run scaling a level the hardware never sees.
+ */
+static u16 read_schedutil_cap(s32 cpu)
+{
+	struct cpufreq_policy *policy;
+	struct cpufreq_governor *gov;
+	struct update_util_data *hook;
+	struct sugov_cpu *sg_cpu;
+	struct sugov_policy *sg_pol;
+	char name[sizeof("schedutil")];
+	u16 cap;
+
+	/*
+	 * The update hook is the primary check: schedutil sets it on
+	 * every CPU it governs and no other governor sets it at all. An
+	 * HWP part in active mode, the performance governor and
+	 * amd-pstate-epp's own paths leave it NULL, which retires the
+	 * ledger without reading a single static BTF variable.
+	 */
+	if (!bpf_ksym_exists(&cpufreq_update_util_data))
+		return 0;
+	hook = cpu_cpufreq_update_util(cpu);
+	if (!hook)
+		return 0;
+
+	/*
+	 * The hook's owner is read from the policy. A kernel without one
+	 * of these fields cannot answer the question, so it keeps the
+	 * ledger inert instead of guessing.
+	 */
+	if (!bpf_ksym_exists(&cpufreq_cpu_data) ||
+	    !bpf_core_type_exists(struct sugov_policy))
+		return 0;
+	if (!bpf_core_field_exists(struct cpufreq_policy, governor) ||
+	    !bpf_core_field_exists(struct cpufreq_policy, governor_data) ||
+	    !bpf_core_field_exists(struct cpufreq_governor, name) ||
+	    !bpf_core_field_exists(struct sugov_cpu, update_util) ||
+	    !bpf_core_field_exists(struct sugov_cpu, sg_policy))
+		return 0;
+
+	policy = cpu_cpufreq_policy(cpu);
+	if (!policy)
+		return 0;
+	gov = BPF_CORE_READ(policy, governor);
+	if (!gov)
+		return 0;
+
+	/*
+	 * Compare the governor by the name sysfs shows, as scx_lavd
+	 * does, and cache the match. A driver that sets the policy
+	 * itself has no governor at all.
+	 */
+	if (gov != READ_ONCE(schedutil_gov)) {
+		if (bpf_core_read_str(name, sizeof(name), &gov->name) < 0 ||
+		    bpf_strncmp(name, sizeof(name), "schedutil"))
+			return 0;
+		WRITE_ONCE(schedutil_gov, gov);
+	}
+
+	/*
+	 * The name rules out every other governor; the identity rules
+	 * out a stale policy: the hook must sit in the sugov_cpu whose
+	 * sg_policy is this policy's governor_data.
+	 */
+	sg_cpu = container_of(hook, struct sugov_cpu, update_util);
+	sg_pol = BPF_CORE_READ(sg_cpu, sg_policy);
+	if (!sg_pol || (void *)sg_pol != BPF_CORE_READ(policy, governor_data))
+		return 0;
+
+	/*
+	 * A CPU with no cap reports zero, and a cap above the one the
+	 * request is scaled to cannot be honoured: both fall back to the
+	 * maximum, the level the platform would pick with no hint.
+	 */
+	cap = (u16)scx_bpf_cpuperf_cap(cpu);
+	if (!cap || cap > SCX_CPUPERF_ONE)
+		cap = SCX_CPUPERF_ONE;
+
+	return cap;
+}
+
+/*
+ * Re-read every CPU's cap and reconcile the ledger with it. Runs once
+ * from init and at the rescue timer's 1Hz afterwards, because a
+ * governor can change under a running scheduler: the caps read at load
+ * then describe a platform that no longer exists.
+ *
+ * The refresh writes the cap word and the seed fields only. The
+ * platform request stays with the local events, which hold the rq_lock
+ * the request belongs to; re-scaling from a timer callback would race
+ * the event that owns it.
+ */
+__hidden void cpuperf_refresh(u64 now, bool is_init)
+{
+	s32 cpu;
+
+	bpf_for(cpu, 0, nr_cpu_ids) {
+		struct cpu_perf *cctx = cpuperf_slot(cpu);
+		u16 old_cap = READ_ONCE(cctx->cap);
+		u16 new_cap = read_schedutil_cap(cpu);
+
+		/*
+		 * Ungoverned: retire the ledger and leave it retired
+		 * until a later refresh finds schedutil on this CPU.
+		 */
+		if (!new_cap) {
+			if (old_cap)
+				WRITE_ONCE(cctx->cap, 0);
+			continue;
+		}
+
+		if (is_init) {
+			/*
+			 * Seed each CPU at its own cap, the level the
+			 * platform would pick unaided, and let the
+			 * smoothing take it down from there.
+			 */
+			cctx->last_running = now;
+			cctx->run_ns = 0;
+			cctx->idle_since = now;
+			cctx->perf_lvl = SCX_CPUPERF_ONE;
+			cctx->perf_req_norm = SCX_CPUPERF_ONE;
+			cctx->perf_req = new_cap;
+			cctx->last_cap = new_cap;
+			/*
+			 * The cap is the arm every local event tests:
+			 * publish it only once the seed is whole, then
+			 * request the level here, where the load path
+			 * may call the platform.
+			 */
+			barrier();
+			WRITE_ONCE(cctx->cap, new_cap);
+			scx_bpf_cpuperf_set(cpu, new_cap);
+		} else if (!old_cap) {
+			/*
+			 * Zero to nonzero at runtime: schedutil took a
+			 * CPU the ledger had retired. Seed a fresh window
+			 * at the floor and leave last_cap zero, so the
+			 * next local event re-scales the request it owns
+			 * from the new cap.
+			 */
+			cctx->last_running = now;
+			cctx->run_ns = 0;
+			cctx->idle_since = now;
+			cctx->perf_lvl = 0;
+			cctx->perf_req_norm = 0;
+			cctx->perf_req = 0;
+			cctx->last_cap = 0;
+			barrier();
+			WRITE_ONCE(cctx->cap, new_cap);
+		} else if (new_cap != old_cap) {
+			/*
+			 * A cap move under a live ledger. Only the local
+			 * events re-scale the request, so they read the
+			 * one-sided last_cap test in update_cpuperf();
+			 * a steady state writes nothing at all.
+			 */
+			WRITE_ONCE(cctx->cap, new_cap);
+		}
+	}
+}
+
+/*
  * Seed the ledger and the platform request on every CPU.
  *
  * A fixed level (-p 0..1024) pins every CPU to it and leaves the ledger
  * inert: the callbacks return on a zero cap, so no window is ever
- * evaluated. In auto mode (-p -1) each CPU starts at its own cap, the
- * level the platform would pick unaided, and the ledger scales down
- * from there; a machine whose cores differ in range therefore scales
- * each by its own maximum.
+ * evaluated. In auto mode (-p -1) cpuperf_refresh() seeds the ledger of
+ * exactly the CPUs schedutil governs.
  */
 __hidden void cpuperf_init(void)
 {
-	u64 now;
 	s32 cpu;
 
 	if (cpuperf_lvl < -1)
 		return;
 
-	now = bpf_ktime_get_ns();
-	bpf_for(cpu, 0, nr_cpu_ids) {
-		struct cpu_perf *cctx = cpuperf_slot(cpu);
-		u16 cap;
-
-		if (cpuperf_lvl >= 0) {
+	if (cpuperf_lvl >= 0) {
+		bpf_for(cpu, 0, nr_cpu_ids)
 			scx_bpf_cpuperf_set(cpu, MIN((u32)cpuperf_lvl,
 						     (u32)SCX_CPUPERF_ONE));
-			continue;
-		}
-
-		/*
-		 * A CPU with no cap reports zero, and a cap above the one
-		 * the request is scaled to cannot be honoured: both fall
-		 * back to the maximum, the level the platform would pick
-		 * with no hint at all.
-		 */
-		cap = (u16)scx_bpf_cpuperf_cap(cpu);
-		if (!cap || cap > SCX_CPUPERF_ONE)
-			cap = SCX_CPUPERF_ONE;
-
-		cctx->last_running = now;
-		cctx->run_ns = 0;
-		cctx->idle_since = now;
-		cctx->perf_lvl = SCX_CPUPERF_ONE;
-		cctx->perf_req_norm = SCX_CPUPERF_ONE;
-		cctx->perf_req = cap;
-		cctx->cap = cap;
-		scx_bpf_cpuperf_set(cpu, cap);
+		return;
 	}
+
+	cpuperf_refresh(bpf_ktime_get_ns(), true);
 }
 
 /*
@@ -218,15 +384,18 @@ static void update_cpuperf(struct cpu_perf *cctx, s32 cpu, u64 now,
 
 	/*
 	 * Scale the normalized level to this CPU's range and request it
-	 * only when it changed; see the comment on perf_req.
+	 * only when it changed; see the comment on perf_req. A cap the
+	 * refresh moved under us re-scales the target too, since the
+	 * request that is already out was computed from the old one.
 	 */
-	if (cctx->perf_req_norm != norm) {
+	if (cctx->perf_req_norm != norm || cctx->last_cap != cap) {
 		u16 target = (u16)(((u32)norm * cap) >> 10);
 
 		if (target > cap)
 			target = cap;
 
 		cctx->perf_req_norm = norm;
+		cctx->last_cap = cap;
 		if (cctx->perf_req != target) {
 			cctx->perf_req = target;
 			scx_bpf_cpuperf_set(cpu, target);

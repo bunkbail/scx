@@ -138,6 +138,53 @@ fn classify_cores(topo: &Topology) -> (CoreClasses, tiers::TierSource) {
     tiers::classify(&ids, &capacity, &is_big_core_type, &max_freq)
 }
 
+/// How many cpufreq policies exist, and how many of them run schedutil.
+///
+/// The BPF side gates the automatic performance level on schedutil
+/// owning a CPU's update hook, so a machine whose policies are all
+/// governed by something else starts with the ledger dormant. This
+/// reads the attribute the governor publishes, counts it, and treats an
+/// unreadable or governless policy as ungoverned rather than guessing;
+/// a machine without cpufreq reports no policies at all.
+fn schedutil_policies() -> (usize, usize) {
+    let mut total = 0;
+    let mut schedutil = 0;
+
+    let Ok(entries) = std::fs::read_dir("/sys/devices/system/cpu/cpufreq") else {
+        return (0, 0);
+    };
+    for entry in entries.flatten() {
+        if !entry.file_name().to_string_lossy().starts_with("policy") {
+            continue;
+        }
+        total += 1;
+        let gov = std::fs::read_to_string(entry.path().join("scaling_governor"));
+        if gov.is_ok_and(|gov| gov.trim() == "schedutil") {
+            schedutil += 1;
+        }
+    }
+    (schedutil, total)
+}
+
+/// The automatic level's startup label, from the policy census.
+fn auto_cpuperf_text(schedutil: usize, total: usize) -> String {
+    if total == 0 {
+        "auto".to_string()
+    } else if schedutil == 0 {
+        "auto (dormant; no policy governed by schedutil)".to_string()
+    } else if schedutil == total {
+        "auto (schedutil active)".to_string()
+    } else {
+        format!("auto (schedutil on {}/{} policies)", schedutil, total)
+    }
+}
+
+/// The startup label for `-p -1`, read from the live policies.
+fn auto_cpuperf_label() -> String {
+    let (schedutil, total) = schedutil_policies();
+    auto_cpuperf_text(schedutil, total)
+}
+
 #[derive(Debug, clap::Parser)]
 #[command(
     name = "scx_baby",
@@ -581,12 +628,15 @@ impl<'a> Scheduler<'a> {
             topo.nodes.len(),
         );
 
-        // Set the CPU frequency performance level (-1 = automatic).
+        // Set the CPU frequency performance level (-1 = automatic). In
+        // auto mode the BPF side only scales CPUs schedutil governs,
+        // so the label says which of the two states the load starts
+        // from.
         info!(
             "cpuperf level: {}",
             match opts.perf_lvl {
                 -2 => "off".into(),
-                -1 => "auto".into(),
+                -1 => auto_cpuperf_label(),
                 n if n < 0 => n.to_string(),
                 0 => "min".into(),
                 1024 => "max".into(),
@@ -1190,6 +1240,20 @@ mod tests {
         assert_eq!(ok.perf_lvl, -2);
         let ok = Opts::try_parse_from(["scx_baby", "-p", "1024"]).unwrap();
         assert_eq!(ok.perf_lvl, 1024);
+    }
+
+    /// The automatic level's startup label names the state the BPF side
+    /// will find: no policies at all, every policy on schedutil, and
+    /// the two mixed cases.
+    #[test]
+    fn auto_cpuperf_label_names_the_schedutil_census() {
+        assert_eq!(auto_cpuperf_text(0, 0), "auto");
+        assert_eq!(
+            auto_cpuperf_text(0, 8),
+            "auto (dormant; no policy governed by schedutil)"
+        );
+        assert_eq!(auto_cpuperf_text(8, 8), "auto (schedutil active)");
+        assert_eq!(auto_cpuperf_text(3, 8), "auto (schedutil on 3/8 policies)");
     }
 
     /*

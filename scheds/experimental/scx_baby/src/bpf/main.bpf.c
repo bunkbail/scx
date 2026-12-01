@@ -878,6 +878,15 @@ static int rescue_timerfn(void *map, int *key, struct bpf_timer *timer)
 	s32 node, cpu;
 	int err;
 
+	/*
+	 * The 1Hz governor refresh rides this timer: a cpufreq policy can
+	 * change under a running scheduler, and the automatic level must
+	 * follow it without a reload. The refresh only writes the cap
+	 * word; the local events re-scale the request they own.
+	 */
+	if (cpuperf_lvl == -1)
+		cpuperf_refresh(now, false);
+
 	if (game_pin) {
 		pin_release_stale(now);
 		/*
