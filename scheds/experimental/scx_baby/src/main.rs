@@ -1289,18 +1289,32 @@ mod tests {
     // scheduler. The topology counts are rodata, so the BPF loops and
     // bounds checks are verified against the synthetic width too, and
     // both hybrid-gate arms are exercised by publishing a tier split
-    // for every shape. The plain flags, the game pin and the profile
-    // are rodata as well, so every combination `Mode::from_opts` can
-    // produce is loaded with its production rodata: a branch the
-    // verifier prunes when a flag is off is still checked when it is
-    // on, and a reachable combination left out of the matrix is a
-    // load-time regression waiting for the kernel that trips it.
+    // for every shape. The plain flags, the game pin, the profile and
+    // the frequency level are rodata as well, so every combination
+    // `Mode::from_opts` can produce is loaded with its production
+    // rodata: a branch the verifier prunes when a flag is off is still
+    // checked when it is on, and a reachable combination left out of
+    // the matrix is a load-time regression waiting for the kernel that
+    // trips it.
     fn load_synthetic(
         shape: &str,
         args: &str,
         nr_cpus: usize,
         log: &mut VerifierLog,
     ) -> anyhow::Result<()> {
+        /*
+         * The topology tables are BABY_MAX_CPUS long and the BPF side
+         * masks the cpu with BABY_MAX_CPUS - 1, so a width past the
+         * table publishes a topology the program never sees. init()
+         * rejects that width for the host; the synthetic widths need
+         * the same bound.
+         */
+        ensure!(
+            nr_cpus <= consts_BABY_MAX_CPUS as usize,
+            "scx_baby supports at most {} CPU IDs, this shape asks for {}",
+            consts_BABY_MAX_CPUS,
+            nr_cpus
+        );
         let mut object = MaybeUninit::uninit();
         let builder = BpfSkelBuilder::default();
         let mut skel = scx_ops_open!(builder, &mut object, baby_ops, None)?;
@@ -1312,9 +1326,12 @@ mod tests {
          */
         let mut argv = vec!["scx_baby"];
         argv.extend(args.split_whitespace());
-        let mode = Mode::from_opts(&Opts::try_parse_from(&argv)?);
+        let opts = Opts::try_parse_from(&argv)?;
+        let mode = Mode::from_opts(&opts);
         let ro = skel.maps.rodata_data.as_mut().unwrap();
         publish_mode(ro, &mode);
+        /* -2 (off), -1 (auto) and a fixed level each verify differently. */
+        ro.cpuperf_lvl = opts.perf_lvl;
         ro.nr_cpu_ids = nr_cpus as u64;
         ro.nr_node_ids = 2;
         /*
@@ -1370,11 +1387,12 @@ mod tests {
         let mut log = VerifierLog::from_env();
         /*
          * Every tuple Mode::from_opts can produce, named by the argv
-         * that produces it. Fourteen shapes x three widths: a reachable
+         * that produces it. Eighteen shapes x three widths: a reachable
          * combination that is missing here is a load the verifier
-         * never sees. The last two arm the stats instrument, which is
-         * the one rodata gate no profile tuple above resolves: every
-         * other row loads the profile production runs without --stats.
+         * never sees. The stats pair arms the instrument no profile
+         * tuple resolves, and the four frequency-level rows publish
+         * -p 0 and -p -2 under both profiles, because cpuperf_lvl is
+         * const volatile and the power programs branch on it.
          */
         for (shape, args) in [
             /* default */
@@ -1402,6 +1420,14 @@ mod tests {
              */
             ("default+stats", "--stats 1"),
             ("--game+stats", "--game --stats 1"),
+            /*
+             * The frequency level: 0 (min) and -2 (off), on top of the
+             * -1 (auto) every row above now publishes.
+             */
+            ("default+p0", "-p 0"),
+            ("default+p_off", "-p -2"),
+            ("game+p0", "--game -p 0"),
+            ("game+p_off", "--game -p -2"),
         ] {
             for nr_cpus in [1usize, 14, 128] {
                 if let Err(error) = load_synthetic(shape, args, nr_cpus, &mut log) {
