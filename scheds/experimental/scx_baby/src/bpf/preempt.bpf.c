@@ -95,7 +95,7 @@ tick_saturation_gate(struct task_struct *p, struct task_ctx *tctx, u64 now)
 		u32 idx = (u32)cpu & (BABY_MAX_CPUS - 1);
 		u64 ran_at = cpu_state[idx].running_at;
 
-		if (now - ran_at >= BABY_TICK_PREEMPT_PROTECT_NS) {
+		if ((s64)(now - ran_at) >= (s64)BABY_TICK_PREEMPT_PROTECT_NS) {
 			s32 node = __COMPAT_scx_bpf_cpu_node(cpu);
 			bool cri = false;
 			bool warm = false;
@@ -412,8 +412,8 @@ s32 BPF_STRUCT_OPS(baby_select_cpu, struct task_struct *p,
 				u64 ran_at = cpu_state[pidx].running_at;
 
 				if (ran_at &&
-				    now - ran_at >=
-					    BABY_TICK_PREEMPT_PROTECT_NS &&
+				    (s64)(now - ran_at) >=
+					    (s64)BABY_TICK_PREEMPT_PROTECT_NS &&
 				    (!READ_ONCE(seat_used[1][pidx]) ||
 				     !scx_bpf_dsq_nr_queued(
 					     fl_cpu2dsq(prev_cpu))) &&
@@ -592,7 +592,8 @@ s32 BPF_STRUCT_OPS(baby_select_cpu, struct task_struct *p,
 
 		ran_at = cpu_state[pcpu_idx].running_at;
 		if (!ran_at ||
-		    now - ran_at < (plain_wake ? PLAIN_WAKE_PROTECT_NS :
+		    (s64)(now - ran_at) <
+		    (s64)(plain_wake ? PLAIN_WAKE_PROTECT_NS :
 					BABY_TICK_PREEMPT_PROTECT_NS)) {
 			tctx->wake_gate_miss = BABY_WG_M5_RESIDENCY;
 			return cpu;

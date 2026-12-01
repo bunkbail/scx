@@ -107,7 +107,8 @@ static __always_inline void seat_after_move(u32 lane, u32 idx, u64 dsq,
 
 static __always_inline void node_after_move(u32 lane, u32 nidx, u64 now)
 {
-	if (now - node_service_at[lane][nidx] > NSEC_PER_MSEC)
+	if ((s64)(now - READ_ONCE(node_service_at[lane][nidx])) >
+	    (s64)NSEC_PER_MSEC)
 		node_service_at[lane][nidx] = now;
 }
 
@@ -181,12 +182,12 @@ void BPF_STRUCT_OPS(baby_dispatch, s32 cpu, struct task_struct *prev)
 		 * with the flag but no claim touches no map here.
 		 */
 		if (game_pin) {
-			if (scx_bpf_dsq_move_to_local(cpu2dsq(cpu), 0)) {
-				seat_service_at[0][idx] = now;
-				return;
-			}
 			if (scx_bpf_dsq_move_to_local(fl_cpu2dsq(cpu), 0)) {
 				seat_service_at[1][idx] = now;
+				return;
+			}
+			if (scx_bpf_dsq_move_to_local(cpu2dsq(cpu), 0)) {
+				seat_service_at[0][idx] = now;
 				return;
 			}
 			if (!READ_ONCE(pin_shield_n)) {
@@ -472,8 +473,8 @@ void BPF_STRUCT_OPS(baby_dispatch, s32 cpu, struct task_struct *prev)
 			if (scx_bpf_dsq_move_to_local(fl_node_dsq, 0)) {
 				if (node_preempt_claim[nidx])
 					node_preempt_claim[nidx] = 0;
-				if (now - node_service_at[1][nidx] >
-				    NSEC_PER_MSEC)
+				if ((s64)(now - READ_ONCE(node_service_at[1][nidx])) >
+				    (s64)NSEC_PER_MSEC)
 					node_service_at[1][nidx] = now;
 				if (has_bulk) {
 					if (stats_enabled)
@@ -503,8 +504,8 @@ void BPF_STRUCT_OPS(baby_dispatch, s32 cpu, struct task_struct *prev)
 		if (scx_bpf_dsq_move_to_local(fl_node_dsq, 0)) {
 			if (node_preempt_claim[nidx])
 				node_preempt_claim[nidx] = 0;
-			if (now - node_service_at[1][nidx] >
-			    NSEC_PER_MSEC)
+			if ((s64)(now - READ_ONCE(node_service_at[1][nidx])) >
+			    (s64)NSEC_PER_MSEC)
 				node_service_at[1][nidx] = now;
 			if (has_bulk) {
 				if (stats_enabled)
@@ -530,8 +531,8 @@ void BPF_STRUCT_OPS(baby_dispatch, s32 cpu, struct task_struct *prev)
 		s32 from = q ? scx_bpf_task_cpu(q) : -1;
 
 		if (node_bulk && scx_bpf_dsq_move_to_local(node, 0)) {
-			if (now - node_service_at[0][nidx] >
-			    NSEC_PER_MSEC)
+			if ((s64)(now - READ_ONCE(node_service_at[0][nidx])) >
+			    (s64)NSEC_PER_MSEC)
 				node_service_at[0][nidx] = now;
 			if (stats_enabled)
 				__sync_fetch_and_add(
@@ -669,7 +670,8 @@ void BPF_STRUCT_OPS(baby_dispatch, s32 cpu, struct task_struct *prev)
 		 * little tier is oversubscribed by more than its own
 		 * depth, the steal is worth the migration again.
 		 */
-		if (now - READ_ONCE(seat_last_enq_ns) <= BABY_SEAT_FRESH_NS) {
+		if ((s64)(now - READ_ONCE(seat_last_enq_ns)) <=
+		    (s64)BABY_SEAT_FRESH_NS) {
 			bool multi_llc = nr_llc_ids > 1;
 			bool multi_node = nr_node_ids > 1;
 			bool no_steal = false;

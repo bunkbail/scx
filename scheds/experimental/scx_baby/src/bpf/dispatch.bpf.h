@@ -195,11 +195,15 @@ static __always_inline bool baby_insert_vtime(struct task_struct *p,
 
 static __always_inline void refill_fl_budget(u32 idx, u64 now)
 {
-	u64 elapsed = now - cpu_state[idx].fl_budget_at;
+	u64 elapsed;
 	s64 credit;
+	s64 d;
 
-	if (!elapsed)
+	d = (s64)(now - cpu_state[idx].fl_budget_at);
+	d &= ~(d >> 63);
+	if (!d)
 		return;
+	elapsed = (u64)d;
 	/*
 	 * Cap the credit window: a CPU that has been idle for a long
 	 * time may start with a full bucket, not an unbounded one.
@@ -252,12 +256,15 @@ static __always_inline void charge_fl_runtime(u32 idx, u64 now,
 	u64 started = cpu_state[idx].fl_running_at;
 	s64 floor = -(s64)(2 * deadline_ns);
 	u64 ran;
+	s64 d;
 
 	if (!started) {
 		cpu_state[idx].fl_running_at = now;
 		return;
 	}
-	ran = now - started;
+	d = (s64)(now - started);
+	d &= ~(d >> 63);
+	ran = (u64)d;
 	if (ran > 4 * deadline_ns)
 		ran = 4 * deadline_ns;
 	if (contended)

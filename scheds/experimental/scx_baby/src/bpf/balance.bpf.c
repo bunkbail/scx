@@ -223,7 +223,8 @@ __hidden bool balance_try_warm_seat(struct task_struct *p, struct task_ctx *tctx
 				{
 					u64 last = READ_ONCE(seat_last_enq_ns);
 
-					if (now - last > BABY_SEAT_STAMP_NS)
+					if ((s64)(now - last) >
+					    (s64)BABY_SEAT_STAMP_NS)
 						WRITE_ONCE(seat_last_enq_ns, now);
 				}
 			}

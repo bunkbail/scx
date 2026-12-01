@@ -66,6 +66,12 @@ const volatile u32 pin_max = 2;
 #define BABY_VTIME_CHARGE_MAX_NS	NSEC_PER_SEC
 
 /*
+ * The most slices a yield pushes the task behind on the node clock:
+ * repeated yields cannot compound the lead past this.
+ */
+#define BABY_YIELD_VT_MAX_SLICES	8ULL
+
+/*
  * Big and little CPU sets, published by userspace at startup. They drive
  * the hybrid compaction below; both stay empty on a single-tier machine,
  * which disables every hybrid path.
@@ -117,9 +123,9 @@ volatile u32 machine_busy_q10;
  * The CPUs a non-pinned task may be placed on while a pin is active:
  * the non-LP set minus the shielded homes and siblings. Held as a
  * cpumask because scx_bpf_select_cpu_and() takes the mask directly.
- * Every CPU starts eligible; the tier syscall clears the LP ones, so
- * without a pin claimed the mask is the non-LP set the plain selector
- * already uses.
+ * baby_init copies the published non-LP set in, and falls back to
+ * every CPU when no tier has been published, so the mask is never
+ * empty.
  */
 private(BABY) struct bpf_cpumask __kptr *pin_worker_cpumask;
 
@@ -326,8 +332,16 @@ void BPF_STRUCT_OPS(baby_enqueue, struct task_struct *p, u64 enq_flags)
 	bool is_running = scx_bpf_task_running(p);
 	u64 bulk_backlog, fl_backlog, slice, now = bpf_ktime_get_ns();
 
-	if (!tctx)
+	if (!tctx) {
+		/*
+		 * No task context to place it with: the global queue is
+		 * the one queue that cannot strand it.
+		 */
+		scx_bpf_dsq_insert(p, SCX_DSQ_GLOBAL, deadline_ns, enq_flags);
+		if (!is_running && !__COMPAT_is_enq_cpu_selected(enq_flags))
+			scx_bpf_kick_cpu(prev_cpu, SCX_KICK_IDLE);
 		return;
+	}
 
 	/*
 	 * Whatever queued this task next, it is not in a tagged queue any
@@ -366,10 +380,25 @@ void BPF_STRUCT_OPS(baby_enqueue, struct task_struct *p, u64 enq_flags)
 		 * task queued in its lane in this round. A fixed two-slice
 		 * push skipped at most two of them.
 		 */
-		u64 lane_backlog = is_lat_cri(tctx) ? fl_backlog :
-						      bulk_backlog;
+		u64 lane_backlog = (!plain && is_lat_cri(tctx)) ?
+				   fl_backlog : bulk_backlog;
 
 		tctx->deadline = now + (lane_backlog + 1) * deadline_ns;
+		/*
+		 * --plain-vtime: a yield also moves the task back on the
+		 * node clock, capped at eight weighted slices so repeated
+		 * yields cannot compound and the value is never lowered.
+		 */
+		if (plain_vtime) {
+			u32 nidx = (u32)node & (BABY_NODE_CLOCK_NR - 1);
+			u64 nvt = READ_ONCE(node_vtime_now[nidx]);
+			u64 push = scale_by_task_weight_inverse(p,
+				MIN(bulk_backlog + 1,
+				    BABY_YIELD_VT_MAX_SLICES) * deadline_ns);
+
+			if (tctx->vtime < nvt + push)
+				tctx->vtime = nvt + push;
+		}
 	} else if ((!is_running || !tctx->tick_preempted) &&
 		   !(enq_flags & (SCX_ENQ_LAST | SCX_ENQ_WAKEUP |
 				  SCX_ENQ_REENQ))) {
@@ -385,6 +414,20 @@ void BPF_STRUCT_OPS(baby_enqueue, struct task_struct *p, u64 enq_flags)
 		 * task re-entering after an empty dispatch.
 		 */
 		tctx->deadline = calc_deadline(p, tctx, now);
+	}
+
+	/*
+	 * A task whose migration is disabled can only run on the CPU it
+	 * is on, so the local DSQ is the one queue that cannot strand it:
+	 * a LOCAL insert lands on task_cpu. It goes before the pin path,
+	 * which would otherwise send it to a remote home.
+	 */
+	if (is_migration_disabled(p)) {
+		scx_bpf_dsq_insert(p, SCX_DSQ_LOCAL, task_slice(tctx),
+				   enq_flags);
+		if (!is_running)
+			scx_bpf_kick_cpu(prev_cpu, SCX_KICK_IDLE);
+		return;
 	}
 
 	/*
@@ -413,7 +456,7 @@ void BPF_STRUCT_OPS(baby_enqueue, struct task_struct *p, u64 enq_flags)
 	 */
 	if (plain && game_pin && READ_ONCE(pin_shield_n) &&
 	    (pin_enqueue_pinned(p, tctx, enq_flags, now) ||
-	     pin_stranded_enqueue(p, enq_flags)))
+	     pin_stranded_enqueue(p, enq_flags, now)))
 		return;
 
 	/*
@@ -604,7 +647,7 @@ void BPF_STRUCT_OPS(baby_stopping, struct task_struct *p, bool runnable)
 		return;
 
 	/* The run that just ended, for the plain wake gate. */
-	if (now > tctx->run_start_ns)
+	if (tctx->run_start_ns && now > tctx->run_start_ns)
 		tctx->last_run_ns = now - tctx->run_start_ns;
 
 	/*
@@ -631,7 +674,7 @@ void BPF_STRUCT_OPS(baby_stopping, struct task_struct *p, bool runnable)
 	 * time, inversely scaled by its weight (cosmos ops.stopping()).
 	 */
 	if (plain_vtime) {
-		u64 used = now > tctx->run_start_ns ?
+		u64 used = tctx->run_start_ns && now > tctx->run_start_ns ?
 			   now - tctx->run_start_ns : 0;
 
 		used = MIN(used, BABY_VTIME_CHARGE_MAX_NS);
@@ -790,6 +833,7 @@ bool BPF_STRUCT_OPS(baby_yield, struct task_struct *p)
 {
 	struct task_ctx *tctx = try_lookup_task_ctx(p);
 	s32 cpu, node;
+	bool work;
 
 	if (!tctx)
 		return false;
@@ -797,10 +841,30 @@ bool BPF_STRUCT_OPS(baby_yield, struct task_struct *p)
 	cpu = scx_bpf_task_cpu(p);
 	node = __COMPAT_scx_bpf_cpu_node(cpu);
 
-	if (!dsq_peek_allowed(cpu2dsq(cpu), cpu) &&
-	    !dsq_peek_allowed(fl_cpu2dsq(cpu), cpu) &&
-	    !dsq_peek_allowed(node, cpu) &&
-	    !dsq_peek_allowed(fl_node2dsq(node), cpu))
+	if (plain && game_pin && READ_ONCE(pin_shield_n)) {
+		bool seat;
+
+		if (pin_owns_cpu(cpu, p))
+			return false;
+		/*
+		 * A shielded CPU withholds the node queues, so only a
+		 * seat it drains itself can serve the rotation.
+		 */
+		seat = dsq_peek_allowed(cpu2dsq(cpu), cpu) ||
+		       dsq_peek_allowed(fl_cpu2dsq(cpu), cpu);
+		if (is_cpu_shielded(cpu, bpf_ktime_get_ns()))
+			work = seat;
+		else
+			work = seat || dsq_peek_allowed(node, cpu) ||
+			       dsq_peek_allowed(fl_node2dsq(node), cpu);
+	} else {
+		work = dsq_peek_allowed(cpu2dsq(cpu), cpu) ||
+		       dsq_peek_allowed(fl_cpu2dsq(cpu), cpu) ||
+		       dsq_peek_allowed(node, cpu) ||
+		       dsq_peek_allowed(fl_node2dsq(node), cpu);
+	}
+
+	if (!work)
 		return false;
 
 	tctx->yield_pending = true;
@@ -871,7 +935,7 @@ struct {
 static bool rescue_one_dsq(u64 dsq, u64 last_service, u64 now)
 {
 	if (__COMPAT_has_generic_reenq() && last_service &&
-	    now - last_service > STARVE_RESCUE_NS &&
+	    (s64)(now - last_service) > (s64)STARVE_RESCUE_NS &&
 	    scx_bpf_dsq_nr_queued(dsq)) {
 		scx_bpf_dsq_reenq___compat(dsq, 0);
 		return true;
@@ -912,10 +976,12 @@ static int rescue_timerfn(void *map, int *key, struct bpf_timer *timer)
 			u32 idx = (u32)cpu & (BABY_MAX_CPUS - 1);
 
 			if (rescue_one_dsq(cpu2dsq(cpu),
-					   seat_service_at[0][idx], now))
+					   READ_ONCE(seat_service_at[0][idx]),
+					   now))
 				seat_used[0][idx] = 0;
 			if (rescue_one_dsq(fl_cpu2dsq(cpu),
-					   seat_service_at[1][idx], now))
+					   READ_ONCE(seat_service_at[1][idx]),
+					   now))
 				seat_used[1][idx] = 0;
 		}
 		/*
@@ -927,9 +993,10 @@ static int rescue_timerfn(void *map, int *key, struct bpf_timer *timer)
 			bpf_for(node, 0, nr_node_ids) {
 				u32 idx = (u32)node & (BABY_NODE_CLOCK_NR - 1);
 
-				rescue_one_dsq(node, node_service_at[0][idx], now);
+				rescue_one_dsq(node,
+					       READ_ONCE(node_service_at[0][idx]), now);
 				rescue_one_dsq(fl_node2dsq(node),
-					       node_service_at[1][idx], now);
+					       READ_ONCE(node_service_at[1][idx]), now);
 			}
 		}
 	}
@@ -944,6 +1011,7 @@ static int rescue_timerfn(void *map, int *key, struct bpf_timer *timer)
 s32 BPF_STRUCT_OPS_SLEEPABLE(baby_init)
 {
 	struct bpf_cpumask *mask;
+	const struct cpumask *nl;
 	struct bpf_timer *timer;
 	u32 key = 0;
 	s32 node, cpu, err;
@@ -1005,10 +1073,11 @@ s32 BPF_STRUCT_OPS_SLEEPABLE(baby_init)
 	}
 
 	/*
-	 * The pin's placement mask starts with every CPU eligible. The
-	 * tier syscall clears the LP bits afterwards, so with no pin
-	 * claimed the mask ends up as the non-LP set the plain selector
-	 * already uses, and shields only ever subtract from it.
+	 * The pin's placement mask starts as the published non-LP set:
+	 * the tiers are published before attach, so the syscalls that
+	 * fill non_lp_cpumask have already run. A machine with no
+	 * published tier falls back to every CPU eligible, and shields
+	 * only ever subtract from the result.
 	 */
 	if (game_pin) {
 		err = init_cpumask(&pin_worker_cpumask);
@@ -1017,8 +1086,13 @@ s32 BPF_STRUCT_OPS_SLEEPABLE(baby_init)
 		bpf_rcu_read_lock();
 		mask = pin_worker_cpumask;
 		if (mask) {
-			bpf_for(cpu, 0, nr_cpu_ids)
-				bpf_cpumask_set_cpu(cpu, mask);
+			nl = cast_mask(non_lp_cpumask);
+			if (nl && !bpf_cpumask_empty(nl)) {
+				bpf_cpumask_copy(mask, nl);
+			} else {
+				bpf_for(cpu, 0, nr_cpu_ids)
+					bpf_cpumask_set_cpu(cpu, mask);
+			}
 		}
 		bpf_rcu_read_unlock();
 	}
@@ -1081,19 +1155,7 @@ int enable_core_class(struct core_arg *input)
 		if (mask)
 			bpf_cpumask_set_cpu(cpu, mask);
 	}
-	/*
-	 * The pin's mask mirrors the non-LP set; a pin only ever clears
-	 * its shielded homes and siblings from it.
-	 */
-	if (game_pin) {
-		mask = pin_worker_cpumask;
-		if (mask) {
-			if (tier == CORE_TIER_LP)
-				bpf_cpumask_clear_cpu(cpu, mask);
-			else
-				bpf_cpumask_set_cpu(cpu, mask);
-		}
-	}
+
 	if (tier == CORE_TIER_BIG)
 		mask = big_cpumask;
 	else if (tier == CORE_TIER_LITTLE)

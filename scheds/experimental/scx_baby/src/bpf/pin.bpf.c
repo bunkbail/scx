@@ -228,7 +228,7 @@ static __noinline u32 pin_busy_sample(u64 now)
 	bool use_non_lp;
 	s32 cpu;
 
-	if (now - old < TIME_PERIOD ||
+	if ((s64)(now - old) < (s64)TIME_PERIOD ||
 	    !__sync_bool_compare_and_swap(&pin_busy_at, old, now))
 		return READ_ONCE(machine_busy_q10);
 
@@ -288,7 +288,9 @@ static __noinline bool pin_slot_take(struct pin_slot *slot,
 
 	if (old == pid)
 		return false;
-	if (old != 0 && now - READ_ONCE(slot->last_seen_ns) <= BABY_PIN_STALE_NS &&
+	if (old != 0 &&
+	    (s64)(now - READ_ONCE(slot->last_seen_ns)) <=
+	    (s64)BABY_PIN_STALE_NS &&
 	    (tctx->duty_q10 <= READ_ONCE(slot->duty_q10) + BABY_PIN_CHALLENGER ||
 	     tctx->pin_streak < BABY_PIN_STREAK_NEED))
 		return false;
@@ -586,6 +588,7 @@ __hidden __noinline bool pin_enqueue_pinned(struct task_struct *p,
 	struct task_struct *curr;
 	struct pin_slot *slot;
 	bool is_running = scx_bpf_task_running(p);
+	bool cuttable;
 	u64 slice = tctx ? task_slice(tctx) : deadline_ns;
 	u32 key = 0, pid = (u32)p->pid;
 	s32 home;
@@ -615,25 +618,27 @@ __hidden __noinline bool pin_enqueue_pinned(struct task_struct *p,
 		return true;
 	}
 
-	if (!scx_bpf_dsq_nr_queued(SCX_DSQ_LOCAL_ON | home)) {
-		curr = __COMPAT_scx_bpf_cpu_curr(home);
-		if (curr && curr != p && !(curr->flags & PF_IDLE) &&
-		    !is_pcpu_task(curr) && !pin_pid_active((u32)curr->pid)) {
-			scx_bpf_dsq_insert(p, SCX_DSQ_LOCAL_ON | home, slice,
-					   enq_flags | SCX_ENQ_PREEMPT);
-			return true;
-		}
+	curr = __COMPAT_scx_bpf_cpu_curr(home);
+	cuttable = curr && curr != p && !(curr->flags & PF_IDLE) &&
+		   !is_pcpu_task(curr) && !pin_pid_active((u32)curr->pid);
+	if (cuttable && !scx_bpf_dsq_nr_queued(SCX_DSQ_LOCAL_ON | home)) {
+		scx_bpf_dsq_insert(p, SCX_DSQ_LOCAL_ON | home, slice,
+				   enq_flags | SCX_ENQ_PREEMPT);
+		return true;
 	}
 
 	/*
-	 * The home runs a task the direct preempt could not displace,
-	 * so the arrival waits in the home's own seat until the home
-	 * reschedules. PREEMPT alone forces that; SCX_KICK_IDLE is
-	 * mutually exclusive with it and setting both aborts the
-	 * scheduler.
+	 * The home runs a task this arrival must not displace (a pcpu
+	 * task, a peer pin, or nothing cuttable), so it parks in the
+	 * home's own seat and the kick is idle. The seat's rescue clock
+	 * is seeded before the insert: a zero clock is unrescuable, and
+	 * the timer must never pair an old clock with a fresh arrival.
 	 */
+	if (!scx_bpf_dsq_nr_queued(fl_cpu2dsq(home)))
+		WRITE_ONCE(seat_service_at[1][(u32)home & (BABY_MAX_CPUS - 1)],
+			   now);
 	scx_bpf_dsq_insert(p, fl_cpu2dsq(home), slice, enq_flags);
-	scx_bpf_kick_cpu(home, SCX_KICK_PREEMPT);
+	scx_bpf_kick_cpu(home, cuttable ? SCX_KICK_PREEMPT : SCX_KICK_IDLE);
 	return true;
 }
 
@@ -680,7 +685,7 @@ __hidden __noinline bool pin_wholly_shielded(const struct task_struct *p)
  * queue, so that is the one queue which always reaches it.
  */
 __hidden __noinline bool pin_stranded_enqueue(struct task_struct *p,
-					      u64 enq_flags)
+					      u64 enq_flags, u64 now)
 {
 	struct task_ctx *tctx;
 	u64 slice;
@@ -697,6 +702,9 @@ __hidden __noinline bool pin_stranded_enqueue(struct task_struct *p,
 
 	tctx = try_lookup_task_ctx(p);
 	slice = tctx ? task_slice(tctx) : deadline_ns;
+	if (!scx_bpf_dsq_nr_queued(cpu2dsq(only)))
+		WRITE_ONCE(seat_service_at[0][(u32)only & (BABY_MAX_CPUS - 1)],
+			   now);
 	scx_bpf_dsq_insert(p, cpu2dsq(only), slice, enq_flags);
 	scx_bpf_kick_cpu(only, SCX_KICK_IDLE);
 	return true;
@@ -820,7 +828,8 @@ __hidden __noinline bool pin_release_stale(u64 now)
 	slot = pin_slot_get(&key);
 	if (slot) {
 		pid = READ_ONCE(slot->pid);
-		if (pid && now - READ_ONCE(slot->last_seen_ns) > BABY_PIN_STALE_NS &&
+		if (pid && (s64)(now - READ_ONCE(slot->last_seen_ns)) >
+		    (s64)BABY_PIN_STALE_NS &&
 		    __sync_val_compare_and_swap(&slot->pid, pid, 0) == pid)
 			released = true;
 	}
@@ -829,7 +838,8 @@ __hidden __noinline bool pin_release_stale(u64 now)
 	slot = pin_slot_get(&key);
 	if (slot) {
 		pid = READ_ONCE(slot->pid);
-		if (pid && now - READ_ONCE(slot->last_seen_ns) > BABY_PIN_STALE_NS &&
+		if (pid && (s64)(now - READ_ONCE(slot->last_seen_ns)) >
+		    (s64)BABY_PIN_STALE_NS &&
 		    __sync_val_compare_and_swap(&slot->pid, pid, 0) == pid)
 			released = true;
 	}
