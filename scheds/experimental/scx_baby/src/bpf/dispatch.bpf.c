@@ -250,7 +250,7 @@ void BPF_STRUCT_OPS(baby_dispatch, s32 cpu, struct task_struct *prev)
 			need_running = false;
 
 		if (!need_running) {
-			cpuperf_on_idle(cpu);
+			cpuperf_on_idle(cpu, now);
 			return;
 		}
 		if (tctx) {
@@ -697,6 +697,6 @@ void BPF_STRUCT_OPS(baby_dispatch, s32 cpu, struct task_struct *prev)
 		cpu_state[idx].fl_running_at = 0;
 		cpu_state[idx].bulk_at = 0;
 		cpu_state[idx].bulk_wait = false;
-		cpuperf_on_idle(cpu);
+		cpuperf_on_idle(cpu, now);
 	}
 }

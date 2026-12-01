@@ -647,9 +647,12 @@ void BPF_STRUCT_OPS(baby_stopping, struct task_struct *p, bool runnable)
 		tctx->deadline = calc_deadline(p, tctx, now);
 
 	/*
-	 * Update CPU runtime for the performance scaling.
+	 * Update CPU runtime for the performance scaling, on the CPU the
+	 * task actually ran on: this callback can run on the new CPU after
+	 * a migration, and last_cpu is what the per-CPU state above is
+	 * cleared through.
 	 */
-	cpuperf_on_stopping(last_cpu, now);
+	cpuperf_on_stopping(scx_bpf_task_cpu(p), now);
 }
 
 /*

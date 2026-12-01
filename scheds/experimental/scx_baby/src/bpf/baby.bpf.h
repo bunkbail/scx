@@ -591,12 +591,49 @@ __hidden void class_init_task(struct task_ctx *tctx, struct task_struct *p, u64 
 
 /*
  * power.bpf.c: CPU performance scaling.
+ *
+ * The level is rodata, so every call below is behind a test of it: a
+ * profile that leaves the platform governor alone (-p -2) folds the
+ * branch at load and the verifier prunes the module's code out of the
+ * programs that call it. The wrappers exist so that test is written
+ * once, in the header, and each module's call site stays a single
+ * statement; the bodies are __hidden so that each one lands in exactly
+ * one program, the caller that needs it.
  */
+extern const volatile s64 cpuperf_lvl;
+
 __hidden void cpuperf_init(void);
-__hidden void cpuperf_on_tick(struct task_struct *p, u64 now, bool max_floor);
-__hidden void cpuperf_on_running(s32 cpu, u64 now, bool max_floor);
-__hidden void cpuperf_on_stopping(s32 cpu, u64 now);
-__hidden void cpuperf_on_idle(s32 cpu);
+__hidden void __cpuperf_on_tick(struct task_struct *p, u64 now,
+				bool max_floor);
+__hidden void __cpuperf_on_running(s32 cpu, u64 now, bool max_floor);
+__hidden void __cpuperf_on_stopping(s32 cpu, u64 now);
+__hidden void __cpuperf_on_idle(s32 cpu, u64 now);
+
+static __always_inline void cpuperf_on_tick(struct task_struct *p, u64 now,
+					    bool max_floor)
+{
+	if (cpuperf_lvl == -1)
+		__cpuperf_on_tick(p, now, max_floor);
+}
+
+static __always_inline void cpuperf_on_running(s32 cpu, u64 now,
+					       bool max_floor)
+{
+	if (cpuperf_lvl == -1)
+		__cpuperf_on_running(cpu, now, max_floor);
+}
+
+static __always_inline void cpuperf_on_stopping(s32 cpu, u64 now)
+{
+	if (cpuperf_lvl == -1)
+		__cpuperf_on_stopping(cpu, now);
+}
+
+static __always_inline void cpuperf_on_idle(s32 cpu, u64 now)
+{
+	if (cpuperf_lvl == -1)
+		__cpuperf_on_idle(cpu, now);
+}
 
 /*
  * balance.bpf.c: the warm-seat balance under oversubscription.
