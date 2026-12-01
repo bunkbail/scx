@@ -51,12 +51,35 @@ const volatile s64 cpuperf_lvl;
  * covering only the sleep.
  *
  * idle_since stamps the idle entry, so a long sleep ends the window
- * instead of being averaged into it.
+ * instead of being averaged into it. It stays zero while the CPU is
+ * known to be running, and it is stamped once per idle episode: a
+ * second idle callback from the same episode must not push it forward,
+ * or the sleep the next running() measures is only its tail.
+ *
+ * Every field below the three stamps is published by the refresh and
+ * read by the local events on other CPUs, in this order: the seed, a
+ * barrier(), then the cap. On x86-64 TSO stores stay in program order,
+ * so a reader that sees a nonzero cap sees the seed that produced it;
+ * the barrier() is the compiler barrier that keeps the two halves from
+ * being reordered or merged, and on a weakly ordered target the same
+ * sequence would need a release store that BPF does not have.
  */
 struct cpu_perf {
 	u64 last_running;
 	u64 run_ns;
 	u64 idle_since;
+	/*
+	 * The CPU's highest performance level, or zero while the CPU is
+	 * not governed by schedutil. Zero keeps the whole ledger inert
+	 * for the CPU; the refresh moves it off zero when the governor
+	 * changes under a running scheduler.
+	 *
+	 * A u32 on a word of its own rather than a u16: it is the arm
+	 * every local event tests and the word the refresh publishes
+	 * last, so it must not share a word with a field that a local
+	 * event rewrites underneath it.
+	 */
+	u32 cap;
 	/* The smoothed level, in [0 .. SCX_CPUPERF_ONE]. */
 	u16 perf_lvl;
 	/* The level perf_lvl was quantized to, before the cap scaling. */
@@ -70,15 +93,12 @@ struct cpu_perf {
 	 * writes the same level over and over keeps tearing down the boost
 	 * its workload earned. Requesting a level only when it changed is
 	 * what lets the boost latch for the duration of a burst.
+	 *
+	 * 0xffff (U16_MAX) is the unset mark a fresh runtime seed writes,
+	 * not a level: no request is ever above SCX_CPUPERF_ONE, so the
+	 * first local event always finds it different and issues one.
 	 */
 	u16 perf_req;
-	/*
-	 * The CPU's highest performance level, or zero while the CPU is
-	 * not governed by schedutil. Zero keeps the whole ledger inert
-	 * for the CPU; the refresh moves it off zero when the governor
-	 * changes under a running scheduler.
-	 */
-	u16 cap;
 	/*
 	 * The cap perf_req_norm was last scaled by. The refresh writes
 	 * cap from the timer, which cannot re-scale a request, so the
@@ -88,7 +108,7 @@ struct cpu_perf {
 	 */
 	u16 last_cap;
 	/* Pad to the line so no two CPUs share one. */
-	u8 __pad[30];
+	u8 __pad[28];
 };
 
 _Static_assert(sizeof(struct cpu_perf) == 64, "one line per CPU");
@@ -142,15 +162,18 @@ static u16 read_schedutil_cap(s32 cpu)
 	struct update_util_data *hook;
 	struct sugov_cpu *sg_cpu;
 	struct sugov_policy *sg_pol;
-	char name[sizeof("schedutil")];
+	char name[16] = {};
 	u16 cap;
 
 	/*
-	 * The update hook is the primary check: schedutil sets it on
-	 * every CPU it governs and no other governor sets it at all. An
-	 * HWP part in active mode, the performance governor and
+	 * The update hook narrows the question but does not answer it:
+	 * schedutil installs it on every CPU it governs, and so do
+	 * ondemand, conservative and a non-HWP intel_pstate. An HWP
+	 * part in active mode, the performance governor and
 	 * amd-pstate-epp's own paths leave it NULL, which retires the
-	 * ledger without reading a single static BTF variable.
+	 * ledger without reading a single static BTF variable; a hook
+	 * that is present still has to pass the name and identity
+	 * checks below.
 	 */
 	if (!bpf_ksym_exists(&cpufreq_update_util_data))
 		return 0;
@@ -182,8 +205,11 @@ static u16 read_schedutil_cap(s32 cpu)
 
 	/*
 	 * Compare the governor by the name sysfs shows, as scx_lavd
-	 * does, and cache the match. A driver that sets the policy
-	 * itself has no governor at all.
+	 * does, and cache the match. The buffer is the kernel's
+	 * CPUFREQ_NAME_LEN and the comparison covers all of it, so the
+	 * match is exact: a governor named "schedutil" followed by
+	 * anything else compares unequal instead of sharing the prefix.
+	 * A driver that sets the policy itself has no governor at all.
 	 */
 	if (gov != READ_ONCE(schedutil_gov)) {
 		if (bpf_core_read_str(name, sizeof(name), &gov->name) < 0 ||
@@ -196,8 +222,15 @@ static u16 read_schedutil_cap(s32 cpu)
 	 * The name rules out every other governor; the identity rules
 	 * out a stale policy: the hook must sit in the sugov_cpu whose
 	 * sg_policy is this policy's governor_data.
+	 *
+	 * The offset is a CO-RE relocation on sugov_cpu.update_util, not
+	 * a container_of(): the field sits at a different offset in
+	 * nearly every kernel that carries sugov_cpu, and a container_of()
+	 * computes it from the target's own definition, which a vmlinux.h
+	 * from a different kernel does not match.
 	 */
-	sg_cpu = container_of(hook, struct sugov_cpu, update_util);
+	sg_cpu = (struct sugov_cpu *)((void *)hook -
+		     bpf_core_field_offset(struct sugov_cpu, update_util));
 	sg_pol = BPF_CORE_READ(sg_cpu, sg_policy);
 	if (!sg_pol || (void *)sg_pol != BPF_CORE_READ(policy, governor_data))
 		return 0;
@@ -223,7 +256,10 @@ static u16 read_schedutil_cap(s32 cpu)
  * The refresh writes the cap word and the seed fields only. The
  * platform request stays with the local events, which hold the rq_lock
  * the request belongs to; re-scaling from a timer callback would race
- * the event that owns it.
+ * the event that owns it. The one exception is a CPU that just lost
+ * schedutil: it is retired to the maximum here, because leaving a stale
+ * low request behind would strand the core at that target with no local
+ * event left to correct it.
  */
 __hidden void cpuperf_refresh(u64 now, bool is_init)
 {
@@ -237,10 +273,15 @@ __hidden void cpuperf_refresh(u64 now, bool is_init)
 		/*
 		 * Ungoverned: retire the ledger and leave it retired
 		 * until a later refresh finds schedutil on this CPU.
+		 * The request goes back to the platform's own maximum,
+		 * because the level this module asked for may have been
+		 * far below the cap of the governor that took over.
 		 */
 		if (!new_cap) {
-			if (old_cap)
+			if (old_cap) {
 				WRITE_ONCE(cctx->cap, 0);
+				scx_bpf_cpuperf_set(cpu, SCX_CPUPERF_ONE);
+			}
 			continue;
 		}
 
@@ -249,10 +290,16 @@ __hidden void cpuperf_refresh(u64 now, bool is_init)
 			 * Seed each CPU at its own cap, the level the
 			 * platform would pick unaided, and let the
 			 * smoothing take it down from there.
+			 *
+			 * idle_since stays zero: the ledger starts with
+			 * no idle episode behind it, and a seed of now
+			 * would read at the first running() as a sleep
+			 * the length of the load, decaying the level it
+			 * was just seeded with.
 			 */
 			cctx->last_running = now;
 			cctx->run_ns = 0;
-			cctx->idle_since = now;
+			cctx->idle_since = 0;
 			cctx->perf_lvl = SCX_CPUPERF_ONE;
 			cctx->perf_req_norm = SCX_CPUPERF_ONE;
 			cctx->perf_req = new_cap;
@@ -261,7 +308,10 @@ __hidden void cpuperf_refresh(u64 now, bool is_init)
 			 * The cap is the arm every local event tests:
 			 * publish it only once the seed is whole, then
 			 * request the level here, where the load path
-			 * may call the platform.
+			 * may call the platform. The barrier() is the
+			 * compiler barrier that keeps the seed stores
+			 * ahead of the cap store; x86-64 TSO supplies
+			 * the hardware ordering between them.
 			 */
 			barrier();
 			WRITE_ONCE(cctx->cap, new_cap);
@@ -273,13 +323,20 @@ __hidden void cpuperf_refresh(u64 now, bool is_init)
 			 * at the floor and leave last_cap zero, so the
 			 * next local event re-scales the request it owns
 			 * from the new cap.
+			 *
+			 * 0xffff is U16_MAX, a value no level can take, so the
+			 * first local event is guaranteed to see perf_req differ
+			 * from its target and issue one: the retire path left the
+			 * platform at the maximum and perf_req still holds the
+			 * level from before it, and this seed is what re-takes
+			 * ownership of the request.
 			 */
 			cctx->last_running = now;
 			cctx->run_ns = 0;
 			cctx->idle_since = now;
 			cctx->perf_lvl = 0;
 			cctx->perf_req_norm = 0;
-			cctx->perf_req = 0;
+			cctx->perf_req = 0xffff;
 			cctx->last_cap = 0;
 			barrier();
 			WRITE_ONCE(cctx->cap, new_cap);
@@ -302,6 +359,11 @@ __hidden void cpuperf_refresh(u64 now, bool is_init)
  * inert: the callbacks return on a zero cap, so no window is ever
  * evaluated. In auto mode (-p -1) cpuperf_refresh() seeds the ledger of
  * exactly the CPUs schedutil governs.
+ *
+ * The two modes are separated by a const volatile test, so a load
+ * carries one of them: the .rodata wrapper in baby.bpf.h gates every
+ * callback on cpuperf_lvl == -1, and this fixed branch is dead code in
+ * an auto load.
  */
 __hidden void cpuperf_init(void)
 {
@@ -333,6 +395,7 @@ static void update_cpuperf(struct cpu_perf *cctx, s32 cpu, u64 now,
 			   bool max_floor)
 {
 	u16 cap = READ_ONCE(cctx->cap);
+	u16 high_thresh, low_thresh;
 	u16 norm;
 	u64 win;
 
@@ -364,22 +427,40 @@ static void update_cpuperf(struct cpu_perf *cctx, s32 cpu, u64 now,
 	}
 
 	/*
+	 * The two bars move with the request that is already out, which
+	 * is what makes the exits symmetric with the entries. While the
+	 * request is at the maximum the high bar drops to 704, so the
+	 * level has to fall a quarter clear of the 768 that raised it
+	 * before the maximum is released. While the request sits at or
+	 * under the floor the low bar stays at 256, so the floor is held
+	 * until the level climbs clear of it; entering the floor from
+	 * anywhere above costs a deeper drop, to 192. The 192 is the
+	 * floor of the middle band, and the band between it and 256 is
+	 * the deadband neither edge flips in.
+	 */
+	high_thresh = (cctx->perf_req_norm == SCX_CPUPERF_ONE) ?
+			      704 : CPUPERF_HIGH_THRESH;
+	low_thresh = (cctx->perf_req_norm &&
+		      cctx->perf_req_norm <= CPUPERF_LOW_THRESH) ?
+			     CPUPERF_LOW_THRESH : 192;
+
+	/*
 	 * The normalized target: maximum above the high bar, the floor
 	 * below the low one, and the smoothed level rounded up to its
 	 * 64-step otherwise. A request that already sits inside the step
 	 * above the smoothed level is kept as it is, so the boundary
 	 * between two steps does not oscillate.
 	 */
-	if (max_floor || cctx->perf_lvl >= CPUPERF_HIGH_THRESH) {
+	if (max_floor || cctx->perf_lvl >= high_thresh) {
 		norm = SCX_CPUPERF_ONE;
-	} else if (cctx->perf_lvl <= CPUPERF_LOW_THRESH) {
+	} else if (cctx->perf_lvl <= low_thresh) {
 		norm = CPUPERF_LOW_THRESH;
 	} else {
 		u16 q = (cctx->perf_lvl + 63) & ~63;
 
 		norm = (cctx->perf_req_norm && q < cctx->perf_req_norm &&
-			q + 64 >= cctx->perf_req_norm) ?
-			       cctx->perf_req_norm : q;
+			cctx->perf_req_norm - q <= 64) ?
+		       cctx->perf_req_norm : q;
 	}
 
 	/*
@@ -427,7 +508,7 @@ __hidden void __cpuperf_on_running(s32 cpu, u64 now, bool max_floor)
 		/*
 		 * A long idle ends the previous window: its runtime is
 		 * stale history, not load to average, and the level
-		 * decays with it - halved after a few windows, dropped
+		 * decays with it - halved after one window, dropped
 		 * outright after four. A short idle keeps both, and the
 		 * window cap in update_cpuperf() stops the brief sleep
 		 * from diluting the runtime it charges.
@@ -483,6 +564,15 @@ __hidden void __cpuperf_on_tick(struct task_struct *p, u64 now, bool max_floor)
 	if (cctx->last_running && now > cctx->last_running)
 		cctx->run_ns += now - cctx->last_running;
 
+	/*
+	 * A tick on this CPU retires the idle episode the last idle
+	 * callback stamped. running() clears the same field on the
+	 * normal path; the tick is what clears it when a task was
+	 * already running at the idle entry, so a later sleep is not
+	 * measured from a stamp that belongs to an earlier episode.
+	 */
+	cctx->idle_since = 0;
+
 	update_cpuperf(cctx, cpu, now, max_floor);
 }
 
@@ -491,6 +581,11 @@ __hidden void __cpuperf_on_tick(struct task_struct *p, u64 now, bool max_floor)
  * entry, which is what the next run measures its sleep against. The
  * write happens once, when the level changes; see the comment on
  * perf_req.
+ *
+ * The stamp itself is written once per episode. This callback fires on
+ * every dispatch that finds nothing worth running, and a second stamp
+ * would push the entry forward, so the next run would measure only the
+ * tail of the sleep and average in the runtime that preceded it.
  */
 __hidden void __cpuperf_on_idle(s32 cpu, u64 now)
 {
@@ -499,7 +594,8 @@ __hidden void __cpuperf_on_idle(s32 cpu, u64 now)
 	if (!READ_ONCE(cctx->cap))
 		return;
 
-	cctx->idle_since = now;
+	if (!cctx->idle_since)
+		cctx->idle_since = now;
 	if (cctx->perf_req) {
 		cctx->perf_req = 0;
 		cctx->perf_req_norm = 0;

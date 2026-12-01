@@ -20,6 +20,7 @@ use stats::WaitCls;
 use stats::WaitGateMiss;
 use stats::{WaitLCRI, WaitType};
 use std::mem::MaybeUninit;
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
@@ -138,7 +139,8 @@ fn classify_cores(topo: &Topology) -> (CoreClasses, tiers::TierSource) {
     tiers::classify(&ids, &capacity, &is_big_core_type, &max_freq)
 }
 
-/// How many cpufreq policies exist, and how many of them run schedutil.
+/// How many cpufreq policies exist under `root`, and how many of them
+/// run schedutil, as `(schedutil, total)`.
 ///
 /// The BPF side gates the automatic performance level on schedutil
 /// owning a CPU's update hook, so a machine whose policies are all
@@ -146,11 +148,14 @@ fn classify_cores(topo: &Topology) -> (CoreClasses, tiers::TierSource) {
 /// reads the attribute the governor publishes, counts it, and treats an
 /// unreadable or governless policy as ungoverned rather than guessing;
 /// a machine without cpufreq reports no policies at all.
-fn schedutil_policies() -> (usize, usize) {
+///
+/// `root` is the cpufreq class directory, which lets the census run
+/// against a fixture; `schedutil_policies()` is the live one.
+fn schedutil_policies_in(root: &Path) -> (usize, usize) {
     let mut total = 0;
     let mut schedutil = 0;
 
-    let Ok(entries) = std::fs::read_dir("/sys/devices/system/cpu/cpufreq") else {
+    let Ok(entries) = std::fs::read_dir(root) else {
         return (0, 0);
     };
     for entry in entries.flatten() {
@@ -166,16 +171,26 @@ fn schedutil_policies() -> (usize, usize) {
     (schedutil, total)
 }
 
+/// How many cpufreq policies the live machine has, and how many run
+/// schedutil, as `(schedutil, total)`.
+fn schedutil_policies() -> (usize, usize) {
+    schedutil_policies_in(Path::new("/sys/devices/system/cpu/cpufreq"))
+}
+
 /// The automatic level's startup label, from the policy census.
+///
+/// The count is the state at load: the BPF side reconciles the ledger
+/// with the governor afterwards at 1Hz, so a policy that changes hands
+/// later does not match the label.
 fn auto_cpuperf_text(schedutil: usize, total: usize) -> String {
     if total == 0 {
         "auto".to_string()
     } else if schedutil == 0 {
-        "auto (dormant; no policy governed by schedutil)".to_string()
+        "auto (at load: dormant; no policy governed by schedutil)".to_string()
     } else if schedutil == total {
-        "auto (schedutil active)".to_string()
+        "auto (at load: schedutil active)".to_string()
     } else {
-        format!("auto (schedutil on {}/{} policies)", schedutil, total)
+        format!("auto (at load: schedutil on {schedutil}/{total} policies)")
     }
 }
 
@@ -1242,6 +1257,78 @@ mod tests {
         assert_eq!(ok.perf_lvl, 1024);
     }
 
+    /// A cpufreq class directory under the system temporary directory,
+    /// removed when the fixture drops, so a failing assertion leaves
+    /// nothing behind. `schedutil_policies_in()` takes the directory as
+    /// an argument, so the census can be exercised without a machine
+    /// whose governors happen to be the ones under test.
+    struct CpufreqFixture {
+        root: std::path::PathBuf,
+    }
+
+    impl CpufreqFixture {
+        fn new(tag: &str) -> Self {
+            let root = std::env::temp_dir().join(format!(
+                "scx_baby-cpufreq-{tag}-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .expect("clock before the epoch")
+                    .as_nanos()
+            ));
+            let _ = std::fs::remove_dir_all(&root);
+            std::fs::create_dir_all(&root).expect("create fixture root");
+            Self { root }
+        }
+
+        /// One entry under the fixture root. `governor` writes a
+        /// `scaling_governor` file; `None` leaves the policy
+        /// governless, the state a driver that owns the policy shows.
+        fn entry(&self, name: &str, governor: Option<&str>) {
+            let dir = self.root.join(name);
+            std::fs::create_dir_all(&dir).expect("create fixture entry");
+            if let Some(governor) = governor {
+                std::fs::write(dir.join("scaling_governor"), format!("{governor}\n"))
+                    .expect("write scaling_governor");
+            }
+        }
+    }
+
+    impl Drop for CpufreqFixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    /// The census counts only `policy*` entries, reads the governor the
+    /// policy publishes rather than the one it is expected to have, and
+    /// treats a governless or unreadable policy as ungoverned.
+    #[test]
+    fn cpufreq_census_counts_only_governed_policy_entries() {
+        let fixture = CpufreqFixture::new("census");
+        fixture.entry("policy0", Some("schedutil"));
+        fixture.entry("policy1", Some("schedutil"));
+        fixture.entry("policy2", Some("powersave"));
+        // The kernel writes the name with a newline; the census trims.
+        fixture.entry("policy3", Some(" schedutil "));
+        // A policy with no governor file at all: ungoverned, counted.
+        fixture.entry("policy4", None);
+        // Not a policy entry, whatever it contains.
+        fixture.entry("cpufreq", Some("schedutil"));
+
+        assert_eq!(schedutil_policies_in(&fixture.root), (3, 5));
+
+        // A root that does not exist reads as a machine with no
+        // cpufreq, not as an error.
+        assert_eq!(schedutil_policies_in(&fixture.root.join("missing")), (0, 0));
+
+        // The guard removes the tree, so the fixture does not
+        // accumulate in the temporary directory across runs.
+        let root = fixture.root.clone();
+        drop(fixture);
+        assert!(!root.exists(), "fixture left behind at {}", root.display());
+    }
+
     /// The automatic level's startup label names the state the BPF side
     /// will find: no policies at all, every policy on schedutil, and
     /// the two mixed cases.
@@ -1250,10 +1337,23 @@ mod tests {
         assert_eq!(auto_cpuperf_text(0, 0), "auto");
         assert_eq!(
             auto_cpuperf_text(0, 8),
-            "auto (dormant; no policy governed by schedutil)"
+            "auto (at load: dormant; no policy governed by schedutil)"
         );
-        assert_eq!(auto_cpuperf_text(8, 8), "auto (schedutil active)");
-        assert_eq!(auto_cpuperf_text(3, 8), "auto (schedutil on 3/8 policies)");
+        assert_eq!(auto_cpuperf_text(8, 8), "auto (at load: schedutil active)");
+        assert_eq!(
+            auto_cpuperf_text(3, 8),
+            "auto (at load: schedutil on 3/8 policies)"
+        );
+
+        // The label the census just took produces.
+        let fixture = CpufreqFixture::new("label");
+        fixture.entry("policy0", Some("schedutil"));
+        fixture.entry("policy1", Some("powersave"));
+        let (schedutil, total) = schedutil_policies_in(&fixture.root);
+        assert_eq!(
+            auto_cpuperf_text(schedutil, total),
+            "auto (at load: schedutil on 1/2 policies)"
+        );
     }
 
     /*
@@ -1457,6 +1557,15 @@ mod tests {
          * tuple resolves, and the four frequency-level rows publish
          * -p 0 and -p -2 under both profiles, because cpuperf_lvl is
          * const volatile and the power programs branch on it.
+         *
+         * Every row that leaves -p at -1 also loads read_schedutil_cap(),
+         * so the matrix is the only place the load is exercised against
+         * the target BTF's sugov_policy and sugov_cpu:
+         * bpf_core_type_exists(struct sugov_policy) and the
+         * bpf_core_field_exists() tests are what let a kernel without
+         * them load with the ledger dormant instead of failing the
+         * relocation, and a field rename on the target shows up as a
+         * load failure only in those rows.
          */
         for (shape, args) in [
             /* default */

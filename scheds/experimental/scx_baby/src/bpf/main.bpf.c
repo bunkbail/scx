@@ -651,6 +651,13 @@ void BPF_STRUCT_OPS(baby_stopping, struct task_struct *p, bool runnable)
 	 * task actually ran on: this callback can run on the new CPU after
 	 * a migration, and last_cpu is what the per-CPU state above is
 	 * cleared through.
+	 *
+	 * ops.stopping runs from put_prev_task_scx() and
+	 * dequeue_task_scx(), both of which hold rq_lock(task_cpu(p)),
+	 * so the ledger write here is serialized against the tick and
+	 * the dispatch on the same CPU. That is also why the request
+	 * itself is issued from the local events and never from the
+	 * refresh timer.
 	 */
 	cpuperf_on_stopping(scx_bpf_task_cpu(p), now);
 }

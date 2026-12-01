@@ -250,7 +250,16 @@ void BPF_STRUCT_OPS(baby_dispatch, s32 cpu, struct task_struct *prev)
 			need_running = false;
 
 		if (!need_running) {
-			cpuperf_on_idle(cpu, now);
+			/*
+			 * A --plain-vtime handoff on a contended SMT
+			 * core leaves prev queued and still running: the
+			 * core is not going idle, and stamping the idle
+			 * entry here would make the next event read the
+			 * run that follows as a sleep and drop the level
+			 * under a task that never stopped.
+			 */
+			if (!prev || !is_queued(prev))
+				cpuperf_on_idle(cpu, now);
 			return;
 		}
 		if (tctx) {
