@@ -1153,6 +1153,29 @@ s32 BPF_STRUCT_OPS_SLEEPABLE(baby_init)
 	return 0;
 }
 
+/*
+ * Per-task setup. task_ctx is task-local storage, so there is no
+ * recycled slot to inherit from; the hazard is the task's own state
+ * outliving a stay outside sched_ext. A task stamped while queued can
+ * leave through sched_setscheduler() without ever running, and with the
+ * first stamp kept at the next enqueue that old stamp would block every
+ * new one and then be charged as a wait it never served. ops.enable
+ * fires on entry and re-entry, so clearing here is what makes the
+ * first-stamp rule safe. The stamp is otherwise written at an enqueue
+ * and consumed in ops.running(); this is the third writer, and it
+ * starts the task from no wait at all.
+ */
+void BPF_STRUCT_OPS(baby_enable, struct task_struct *p)
+{
+	struct task_ctx *tctx = try_lookup_task_ctx(p);
+
+	if (!tctx)
+		return;
+
+	tctx->wait_stamp = 0;
+	tctx->wake_gate_miss = BABY_WG_NO_GATE;
+}
+
 void BPF_STRUCT_OPS(baby_exit, struct scx_exit_info *ei)
 {
 	UEI_RECORD(uei, ei);
@@ -1226,6 +1249,7 @@ SCX_OPS_DEFINE(baby_ops,
 		       .yield			= (void *)baby_yield,
 		       .cpu_release		= (void *)baby_cpu_release,
 		       .init_task		= (void *)baby_init_task,
+		       .enable			= (void *)baby_enable,
 		       .init			= (void *)baby_init,
 	       .exit			= (void *)baby_exit,
 	       .timeout_ms		= 5000,

@@ -23,6 +23,7 @@ use std::mem::MaybeUninit;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
@@ -59,8 +60,18 @@ const SCHEDULER_NAME: &str = "scx_baby";
 /// node map only holds nodes with online CPUs, while the BPF side
 /// creates a DSQ for every possible node id.
 fn possible_node_ids() -> Result<usize> {
-    let text = std::fs::read_to_string("/sys/devices/system/node/possible")
-        .context("reading /sys/devices/system/node/possible")?;
+    let text = match std::fs::read_to_string("/sys/devices/system/node/possible") {
+        Ok(text) => text,
+        /*
+         * CONFIG_NUMA=n publishes no node class at all: the machine has
+         * one node and the BPF side creates one DSQ for it. Treating
+         * that as an error refused to start on every non-NUMA kernel.
+         */
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(1),
+        Err(err) => {
+            return Err(err).context("reading /sys/devices/system/node/possible");
+        }
+    };
     let mut max: Option<usize> = None;
     for part in text.trim().split(',') {
         let part = part.trim();
@@ -458,8 +469,9 @@ impl Mode {
             /*
              * The wait/census instrument and the distance histograms run
              * only when the scheduler was started with --stats: the flag
-             * is fixed at load. The wait stamps stay unconditional; the
-             * starve-rescue timer reads them.
+             * is fixed at load. The wait stamps stay unconditional: they
+             * carry the earliest unserved arrival and are consumed in
+             * ops.running().
              */
             stats: opts.stats.is_some(),
         }
@@ -520,9 +532,26 @@ fn lane_split(nr_class: &[u64], plain: bool) -> Vec<u64> {
 }
 
 struct Scheduler<'a> {
-    skel: BpfSkel<'a>,
+    /*
+     * Drop order is declaration order. The link holds the ops the
+     * programs belong to, so it goes before the skeleton that owns
+     * them; a link dropped after the skeleton is a use-after-free the
+     * kernel reports as a bad unregister.
+     */
     struct_ops: Option<libbpf_rs::Link>,
     stats_server: StatsServer<(), Metrics>,
+    skel: BpfSkel<'a>,
+}
+
+/// The wait maxima one snapshot took, in the widths the stats helpers
+/// read. `get_metrics` fills it and swaps each BPF maximum to zero
+/// atomically, so each maximum belongs to one interval (counts are read
+/// right after).
+struct WaitMaxima {
+    cls: [u64; consts_BABY_WDEPTH_NR as usize * consts_BABY_WCLS_NR as usize],
+    typ: [u64; consts_BABY_WDEPTH_NR as usize * consts_BABY_WTYPE_NR as usize],
+    lcri: [u64; consts_BABY_WDEPTH_NR as usize * 2],
+    wg: [u64; consts_BABY_WDEPTH_NR as usize * consts_BABY_WG_NR as usize],
 }
 
 impl<'a> Scheduler<'a> {
@@ -709,14 +738,21 @@ impl<'a> Scheduler<'a> {
         // Publish the tier masks; the counts went in as rodata above.
         Self::publish_core_classes(&mut skel, &classes)?;
 
-        // Attach the scheduler.
-        let struct_ops = Some(scx_ops_attach!(skel, baby_ops)?);
+        /*
+         * The stats server is up before the ops attach: a client that
+         * connects the moment the scheduler goes live must find the
+         * channel open, not a refused connection that only a later
+         * retry can repair.
+         */
         let stats_server = StatsServer::new(stats::server_data()).launch()?;
 
+        // Attach the scheduler.
+        let struct_ops = Some(scx_ops_attach!(skel, baby_ops)?);
+
         Ok(Self {
-            skel,
             struct_ops,
             stats_server,
+            skel,
         })
     }
 
@@ -762,25 +798,40 @@ impl<'a> Scheduler<'a> {
         Ok(())
     }
 
+    /// Take the wait maxima out of the BPF map and zero them in place.
+    ///
+    /// One atomic swap per element: a charge that lands between the
+    /// read and the reset is either in this interval's maximum or the
+    /// next one, and a plain read followed by a zero fill would drop
+    /// it. The counts are read after, so a charge racing the swap is
+    /// still counted.
     fn get_metrics(&mut self) -> Metrics {
-        let metrics = self.read_metrics();
+        let maxima = {
+            let bss_data = self.skel.maps.bss_data.as_mut().unwrap();
+            WaitMaxima {
+                cls: Self::take_max(&mut bss_data.nr_wait_cls_max),
+                typ: Self::take_max(&mut bss_data.nr_wait_type_max),
+                lcri: Self::take_max(&mut bss_data.nr_wait_lcri_max),
+                wg: Self::take_max(&mut bss_data.nr_wait_wg_max),
+            }
+        };
 
-        /*
-         * Reset the BPF maxima after the read, so the next snapshot
-         * reports its own interval maximum rather than the all-time
-         * high-water mark. A BPF update racing the reset can lose one
-         * sample; the report is diagnostic and the counts are not.
-         */
-        let bss_data = self.skel.maps.bss_data.as_mut().unwrap();
-        bss_data.nr_wait_cls_max.fill(0);
-        bss_data.nr_wait_type_max.fill(0);
-        bss_data.nr_wait_lcri_max.fill(0);
-        bss_data.nr_wait_wg_max.fill(0);
-
-        metrics
+        self.read_metrics(&maxima)
     }
 
-    fn read_metrics(&self) -> Metrics {
+    /// Swap one fixed-width array of BPF maxima to zero and return what
+    /// it held.
+    fn take_max<const N: usize>(a: &mut [u64; N]) -> [u64; N] {
+        let base = a.as_mut_ptr();
+
+        std::array::from_fn(|i| {
+            // SAFETY: `base.add(i)` is in bounds of the map value's
+            // array and every element is a naturally aligned u64.
+            unsafe { AtomicU64::from_ptr(base.add(i)) }.swap(0, Ordering::Relaxed)
+        })
+    }
+
+    fn read_metrics(&self, maxima: &WaitMaxima) -> Metrics {
         let bss_data = self.skel.maps.bss_data.as_ref().unwrap();
         let rodata = self.skel.maps.rodata_data.as_ref().unwrap();
         // The class table is the single source for the per-depth totals
@@ -789,11 +840,11 @@ impl<'a> Scheduler<'a> {
         let (wait_n, wait_ns, wait_max, wait_slow) = WaitB::from_cls(
             &bss_data.nr_wait_cls_n,
             &bss_data.nr_wait_cls_ns,
-            &bss_data.nr_wait_cls_max,
+            &maxima.cls,
             &bss_data.nr_wait_cls_slow,
         );
         Metrics {
-            nr_running: bss_data.nr_running,
+            nr_running: (bss_data.nr_running as i64).max(0) as u64,
             stats_enabled: rodata.stats_enabled as u64,
             nr_direct_dispatches: bss_data.nr_direct_dispatches,
             nr_preemptions: bss_data.nr_preemptions,
@@ -828,25 +879,25 @@ impl<'a> Scheduler<'a> {
             wait_cls: WaitCls::of(
                 &bss_data.nr_wait_cls_n,
                 &bss_data.nr_wait_cls_ns,
-                &bss_data.nr_wait_cls_max,
+                &maxima.cls,
                 &bss_data.nr_wait_cls_slow,
             ),
             wait_type: WaitType::of(
                 &bss_data.nr_wait_type_n,
                 &bss_data.nr_wait_type_ns,
-                &bss_data.nr_wait_type_max,
+                &maxima.typ,
                 &bss_data.nr_wait_type_slow,
             ),
             wait_lcri: WaitLCRI::of(
                 &bss_data.nr_wait_lcri_n,
                 &bss_data.nr_wait_lcri_ns,
-                &bss_data.nr_wait_lcri_max,
+                &maxima.lcri,
                 &bss_data.nr_wait_lcri_slow,
             ),
             wait_wg: WaitGateMiss::of(
                 &bss_data.nr_wait_wg_n,
                 &bss_data.nr_wait_wg_ns,
-                &bss_data.nr_wait_wg_max,
+                &maxima.wg,
                 &bss_data.nr_wait_wg_slow,
             ),
             nr_arr_wake_seat: bss_data.nr_arr_type[2],
@@ -863,12 +914,33 @@ impl<'a> Scheduler<'a> {
 
     fn run(&mut self, shutdown: Arc<AtomicBool>) -> Result<UserExitInfo> {
         let (res_ch, req_ch) = self.stats_server.channels();
+        let mut stats_alive = true;
 
         while !shutdown.load(Ordering::Relaxed) && !self.exited() {
             match req_ch.recv_timeout(Duration::from_secs(1)) {
-                Ok(()) => res_ch.send(self.get_metrics())?,
+                Ok(()) => {
+                    /*
+                     * res_ch is the channel back to the stats server
+                     * thread, so a failed send means that thread is
+                     * gone, not that a client closed. Losing telemetry
+                     * must not take the scheduler down with it: drop
+                     * monitoring and keep serving.
+                     */
+                    if stats_alive && res_ch.send(self.get_metrics()).is_err() {
+                        warn!("stats server closed the reply channel; monitoring off");
+                        stats_alive = false;
+                    }
+                }
                 Err(RecvTimeoutError::Timeout) => {}
-                Err(e) => Err(e)?,
+                Err(RecvTimeoutError::Disconnected) => {
+                    if stats_alive {
+                        warn!("stats request channel closed; monitoring off");
+                        stats_alive = false;
+                    }
+                    // The receiver is gone for good; sleep the poll
+                    // interval instead of spinning on a dead channel.
+                    std::thread::sleep(Duration::from_secs(1));
+                }
             }
         }
 
@@ -931,6 +1003,23 @@ fn main() -> Result<()> {
         );
     }
 
+    /*
+     * -p is applied by the BPF side only on CPUs whose policy runs
+     * schedutil, and the auto path reports the same census at load. A
+     * fixed level on a machine governed otherwise is silently inert,
+     * which reads as a broken knob, so say which policies it reaches.
+     */
+    if opts.perf_lvl >= 0 {
+        let (schedutil, total) = schedutil_policies();
+        if total > 0 && schedutil < total {
+            warn!(
+                "-p {}: the level only takes effect on schedutil-governed policies \
+                 ({schedutil} of {total})",
+                opts.perf_lvl
+            );
+        }
+    }
+
     let shutdown = Arc::new(AtomicBool::new(false));
     let shutdown_clone = shutdown.clone();
     ctrlc::set_handler(move || {
@@ -940,22 +1029,25 @@ fn main() -> Result<()> {
 
     let mut monitor = None;
     if let Some(intv) = opts.monitor.or(opts.stats) {
-        ensure!(
-            intv.is_finite() && intv > 0.0,
-            "--stats/--monitor interval must be a positive number of seconds"
-        );
+        /*
+         * try_from_secs_f64 rejects nan, infinity, negative values and
+         * anything that rounds to zero: from_secs_f64 panics on the
+         * first three and a zero period spins the monitor.
+         */
+        let period = Duration::try_from_secs_f64(intv)
+            .ok()
+            .filter(|d| !d.is_zero())
+            .context("--stats/--monitor interval must be a positive number of seconds")?;
         let shutdown_copy = shutdown.clone();
-        let jh = std::thread::spawn(move || {
-            match stats::monitor(Duration::from_secs_f64(intv), shutdown_copy) {
-                Ok(_) => {
-                    debug!("stats monitor thread finished successfully")
-                }
-                Err(error_object) => {
-                    warn!(
-                        "stats monitor thread finished because of an error {}",
-                        error_object
-                    )
-                }
+        let jh = std::thread::spawn(move || match stats::monitor(period, shutdown_copy) {
+            Ok(_) => {
+                debug!("stats monitor thread finished successfully")
+            }
+            Err(error_object) => {
+                warn!(
+                    "stats monitor thread finished because of an error {}",
+                    error_object
+                )
             }
         });
         if opts.monitor.is_some() {
@@ -967,6 +1059,11 @@ fn main() -> Result<()> {
 
     let mut open_object = MaybeUninit::uninit();
     loop {
+        // Ctrl-C between a restart and the next load: never load and
+        // attach a scheduler the operator already asked to stop.
+        if shutdown.load(Ordering::Relaxed) {
+            break;
+        }
         let mut sched = Scheduler::init(&opts, &mut open_object)?;
         if !sched.run(shutdown.clone())?.should_restart() {
             break;
@@ -1449,6 +1546,46 @@ mod tests {
         }
     }
 
+    /*
+     * A real machine's topology at its own width: the tier sets and the
+     * per-CPU cache ids the target publishes. `llc`, `l2`, `core` and
+     * `sibling` are 1-based like the rodata the BPF side compares, and
+     * `sibling` is 0 where the machine has no SMT.
+     */
+    struct RealTopo {
+        big: &'static [usize],
+        little: &'static [usize],
+        lp: &'static [usize],
+        llc: &'static [u32],
+        l2: &'static [u32],
+        core: &'static [u32],
+        sibling: &'static [u32],
+        nr_llc_ids: u64,
+    }
+
+    /*
+     * H225: 4 P + 8 E + 2 LP-E (Core Ultra 5 225H). LLC 1 holds CPUs
+     * 0..11 and the LP islands sit on LLC 2; the P cores have private
+     * L2s, the E cores two groups of four, the islands one; no SMT.
+     */
+    const H225_BIG: [usize; 4] = [0, 1, 2, 3];
+    const H225_LITTLE: [usize; 8] = [4, 5, 6, 7, 8, 9, 10, 11];
+    const H225_LP: [usize; 2] = [12, 13];
+    const H225_LLC: [u32; 14] = [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2];
+    const H225_L2: [u32; 14] = [1, 2, 3, 4, 5, 5, 5, 5, 6, 6, 6, 6, 7, 7];
+    const H225_CORE: [u32; 14] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14];
+    const H225_SIB: [u32; 14] = [0; 14];
+
+    /*
+     * Homo12: twelve identical cores on one LLC, SMT pairs sharing an
+     * L2, and nothing in the little or LP tiers.
+     */
+    const HOMO12_BIG: [usize; 12] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
+    const HOMO12_LLC: [u32; 12] = [1; 12];
+    const HOMO12_L2: [u32; 12] = [1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6];
+    const HOMO12_CORE: [u32; 12] = [1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6];
+    const HOMO12_SIB: [u32; 12] = [2, 1, 4, 3, 6, 5, 8, 7, 10, 9, 12, 11];
+
     // Load only, never attach: the synthetic shapes drive no live
     // scheduler. The topology counts are rodata, so the BPF loops and
     // bounds checks are verified against the synthetic width too, and
@@ -1464,6 +1601,7 @@ mod tests {
         shape: &str,
         args: &str,
         nr_cpus: usize,
+        real: Option<&RealTopo>,
         log: &mut VerifierLog,
     ) -> anyhow::Result<()> {
         /*
@@ -1497,26 +1635,76 @@ mod tests {
         /* -2 (off), -1 (auto) and a fixed level each verify differently. */
         ro.cpuperf_lvl = opts.perf_lvl;
         ro.nr_cpu_ids = nr_cpus as u64;
-        ro.nr_node_ids = 2;
-        /*
-         * The synthetic table below publishes LLC ids cpu % 8, so a
-         * one-CPU load reports a single LLC and takes the arm where
-         * the node ring is pruned.
-         */
-        ro.nr_llc_ids = nr_cpus.min(8) as u64;
-        ro.nr_big_cpus = (nr_cpus / 2) as u64;
-        ro.nr_little_cpus = (nr_cpus - nr_cpus / 2) as u64;
         ro.vtime_lag_ns = 20_000_000;
-        for cpu in 0..nr_cpus.min(ro.topo_node.len()) {
-            // Two node-ish halves, eight LLCs, per-pair L2 groups
-            // and SMT pairs - a denser distance ladder than any
-            // real host of this size.
-            ro.topo_node[cpu] = if cpu < nr_cpus / 2 { 1 } else { 2 };
-            ro.topo_llc[cpu] = (cpu % 8) as u32 + 1;
-            ro.topo_l2[cpu] = (cpu / 2) as u32 + 1;
-            ro.topo_core[cpu] = (cpu / 2) as u32 + 1;
+        /*
+         * The tier sets this load publishes. The ladder splits in half
+         * and has no island; a real shape carries the sets its machine
+         * reports, so the hybrid and LP arms are live at the widths that
+         * machine runs.
+         */
+        let classes = match real {
+            None => CoreClasses {
+                big: (0..nr_cpus / 2).collect(),
+                little: (nr_cpus / 2..nr_cpus).collect(),
+                lp: Vec::new(),
+            },
+            Some(topo) => CoreClasses {
+                big: topo.big.to_vec(),
+                little: topo.little.to_vec(),
+                lp: topo.lp.to_vec(),
+            },
+        };
+        ro.nr_big_cpus = classes.big.len() as u64;
+        ro.nr_little_cpus = classes.little.len() as u64;
+        match real {
+            None => {
+                /*
+                 * Two node-ish halves, eight LLCs, per-pair L2 groups
+                 * and SMT pairs - a denser distance ladder than any
+                 * real host of this size.
+                 */
+                ro.nr_node_ids = 2;
+                ro.nr_llc_ids = nr_cpus.min(8) as u64;
+                for cpu in 0..nr_cpus.min(ro.topo_node.len()) {
+                    ro.topo_node[cpu] = if cpu < nr_cpus / 2 { 1 } else { 2 };
+                    ro.topo_llc[cpu] = (cpu % 8) as u32 + 1;
+                    ro.topo_l2[cpu] = (cpu / 2) as u32 + 1;
+                    ro.topo_core[cpu] = (cpu / 2) as u32 + 1;
+                }
+            }
+            Some(topo) => {
+                ro.nr_node_ids = 1;
+                ro.nr_llc_ids = topo.nr_llc_ids;
+                for cpu in 0..nr_cpus.min(ro.topo_node.len()) {
+                    ro.topo_node[cpu] = 1;
+                    ro.topo_llc[cpu] = topo.llc[cpu];
+                    ro.topo_l2[cpu] = topo.l2[cpu];
+                    ro.topo_core[cpu] = topo.core[cpu];
+                }
+            }
         }
-        let loaded = scx_ops_load!(skel, baby_ops, uei)?;
+        /*
+         * The sibling table production fills from the core map. A
+         * synthetic shape has no core map: pair the ladder's cores
+         * lsb-first, and let a real shape's own table say where SMT is.
+         */
+        for cpu in 0..nr_cpus.min(ro.topo_sibling.len()) {
+            ro.topo_sibling[cpu] = match real {
+                Some(topo) => topo.sibling[cpu],
+                None if nr_cpus >= 2 && (cpu ^ 1) < nr_cpus => (cpu ^ 1) as u32 + 1,
+                None => 0,
+            };
+        }
+        let mut loaded = scx_ops_load!(skel, baby_ops, uei)?;
+        /*
+         * The tier masks are written by test_running enable_core_class
+         * on a live CPU id, so only a shape that fits inside the host's
+         * CPU ids can publish them. The load cost is the same either
+         * way; this covers the program's inputs, not the verifier.
+         */
+        if nr_cpus <= *NR_CPU_IDS {
+            Scheduler::publish_core_classes(&mut loaded, &classes)?;
+        }
         if log.enabled() {
             use libbpf_rs::skel::Skel as _;
             use std::os::fd::AsFd as _;
@@ -1587,12 +1775,16 @@ mod tests {
                 "--game --no-game-pin --plain-wake",
             ),
             ("--game --plain-wake", "--game --plain-wake"),
+            /* The pin's one-slot shape: a narrower rodata tuple. */
+            ("game+pin1", "--game --pin-max 1"),
             /*
              * The stats instrument on the two profiles that ship. The
              * interval is inert at load: only stats_enabled is rodata.
              */
             ("default+stats", "--stats 1"),
             ("--game+stats", "--game --stats 1"),
+            /* A rising wake on the gaming queue with the instrument on. */
+            ("game+wake+stats", "--game --plain-wake --stats 1"),
             /*
              * The frequency level: 0 (min) and -2 (off), on top of the
              * -1 (auto) every row above now publishes.
@@ -1603,8 +1795,56 @@ mod tests {
             ("game+p_off", "--game -p -2"),
         ] {
             for nr_cpus in [1usize, 14, 128] {
-                if let Err(error) = load_synthetic(shape, args, nr_cpus, &mut log) {
+                if let Err(error) = load_synthetic(shape, args, nr_cpus, None, &mut log) {
                     failures.push(format!("{nr_cpus} CPUs {shape}: {error:#}"));
+                }
+            }
+        }
+        /*
+         * The two deployed shapes at their own widths, on the profiles
+         * the fleet ships. A ladder of the same width is a different
+         * topology: one LLC with SMT pairs, or a 4+8+2 split whose LP
+         * islands sit on an LLC of their own.
+         */
+        let real = [
+            (
+                "Homo12",
+                RealTopo {
+                    big: &HOMO12_BIG,
+                    little: &[],
+                    lp: &[],
+                    llc: &HOMO12_LLC,
+                    l2: &HOMO12_L2,
+                    core: &HOMO12_CORE,
+                    sibling: &HOMO12_SIB,
+                    nr_llc_ids: 1,
+                },
+            ),
+            (
+                "H225",
+                RealTopo {
+                    big: &H225_BIG,
+                    little: &H225_LITTLE,
+                    lp: &H225_LP,
+                    llc: &H225_LLC,
+                    l2: &H225_L2,
+                    core: &H225_CORE,
+                    sibling: &H225_SIB,
+                    nr_llc_ids: 2,
+                },
+            ),
+        ];
+        for (shape, topo) in &real {
+            let nr_cpus = topo.llc.len();
+            for (profile, args) in [
+                ("default", ""),
+                ("--game", "--game"),
+                ("default+stats", "--stats 1"),
+                ("--game+stats", "--game --stats 1"),
+            ] {
+                let label = format!("{shape} {profile}");
+                if let Err(error) = load_synthetic(&label, args, nr_cpus, Some(topo), &mut log) {
+                    failures.push(format!("{nr_cpus} CPUs {label}: {error:#}"));
                 }
             }
         }

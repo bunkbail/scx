@@ -12,8 +12,10 @@
 /*
  * The wait/census instrument and the distance histograms run only when
  * userspace asked for stats at load; the flag is rodata, fixed with
- * --stats. The wait stamps stay unconditional: the starve-rescue timer
- * reads them as its queue-arrival clock.
+ * --stats. The wait stamps stay unconditional: a stamp carries the
+ * earliest unserved arrival of a wait and is consumed in
+ * ops.running(). The rescue clock is a per-node stamp of its own
+ * (node_service_at) and reads neither.
  */
 const volatile bool stats_enabled;
 
@@ -96,11 +98,13 @@ volatile u64 nr_seat_move[BABY_DIST_NR];
 volatile u64 nr_pull_land[BABY_DIST_NR];
 
 /*
- * Wait-at-depth instrument. An enqueue that parks a task in a seat or
- * the shared queue stamps the arrival time and the depth it waits
- * behind (0, 1, 2, 3+). ops.running() charges the realized wait to that
- * bucket, so a tail can be attributed to consumption (depth 0) or
- * rotation cost.
+ * Wait-at-depth instrument. The first enqueue that parks a task in a
+ * seat or the shared queue stamps the arrival time and the depth it
+ * waits behind (0, 1, 2, 3+); a re-enqueue before the task runs keeps
+ * that stamp, so the charge covers the wait the arrival paid from the
+ * moment it first went runnable. ops.running() consumes the stamp and
+ * charges the realized wait to that bucket, so a tail can be
+ * attributed to consumption (depth 0) or rotation cost.
  *
  * One table, split by class: each stamped task carries two class bits
  * from ops.runnable(), where the burst and wake-frequency EWMAs are
@@ -170,13 +174,56 @@ volatile u64 nr_census_seat[BABY_CENSUS_NR];
 volatile u64 nr_census_shared[BABY_CENSUS_NR];
 
 /*
+ * Raise a diagnostic maximum. The bucket is read once, and the CAS only
+ * stores when it still holds that value, so a retry can never write a
+ * smaller maximum over a larger one: re-reading the target before the
+ * compare is what allowed a slower contender to clobber a raise it had
+ * not yet seen. The ladder is bounded at three attempts, which is what
+ * the verifier needs to see, so a fourth concurrent contender can still
+ * lose its own sample while the bucket itself only ever moves up.
+ */
+static __always_inline void stat_max(volatile u64 *p, u64 v)
+{
+	u64 old = *p;
+	u64 cur;
+
+	if (v <= old)
+		return;
+
+	cur = __sync_val_compare_and_swap((u64 *)p, old, v);
+	if (cur == old || v <= cur)
+		return;
+	old = cur;
+
+	cur = __sync_val_compare_and_swap((u64 *)p, old, v);
+	if (cur == old || v <= cur)
+		return;
+	old = cur;
+
+	__sync_val_compare_and_swap((u64 *)p, old, v);
+}
+
+/*
  * Stamp a waiting arrival for the wait-at-depth instrument. The depth
  * is clamped here by assignment through the u8 field and masked again
  * at the charging site, so the verifier can prove the bucket index.
+ *
+ * The first arrival keeps the stamp: a task bounced through an RT lease
+ * or re-enqueued before it ran waits once, from the arrival that
+ * started the wait, so overwriting would charge only the last leg. The
+ * stamp, the depth and the class therefore follow the earliest unserved
+ * arrival, while arrival_is_wake, is_lat_cri and wake_gate_miss are
+ * read from tctx at the charge. wait_shared records the latest queue
+ * placement on tctx rather than the first.
  */
 __hidden void stamp_wait(struct task_ctx *tctx, u64 now, u64 depth, bool shared)
 {
 	u8 type = tctx->arrival_is_wake & 1;
+
+	if (tctx->wait_stamp) {
+		tctx->wait_shared = shared;
+		return;
+	}
 
 	tctx->wait_stamp = now;
 	tctx->wait_depth = (u8)MIN(depth, BABY_WDEPTH_NR - 1);
@@ -228,14 +275,22 @@ __hidden void charge_wait(struct task_ctx *tctx, u64 now)
 
 	{
 		u64 wait = now - stamp;
+
+		/*
+		 * A stamp taken on another CPU's clock, or a charge that races
+		 * the ktime read, makes the delta negative and it then reports
+		 * as a near-eternity wait: clamp it.
+		 */
+		if ((s64)wait < 0)
+			wait = 0;
+
 		u32 b = tctx->wait_depth & (BABY_WDEPTH_NR - 1);
 		u32 c = tctx->wait_cls & (BABY_WCLS_NR - 1);
 		u32 i = c * BABY_WDEPTH_NR + b;
 
 		__sync_fetch_and_add(&nr_wait_cls_n[i], 1);
 		__sync_fetch_and_add(&nr_wait_cls_ns[i], wait);
-		if (wait > nr_wait_cls_max[i])
-			nr_wait_cls_max[i] = wait;
+		stat_max(&nr_wait_cls_max[i], wait);
 		if (wait > BABY_WAIT_SLOW_NS)
 			__sync_fetch_and_add(&nr_wait_cls_slow[i], 1);
 
@@ -244,8 +299,7 @@ __hidden void charge_wait(struct task_ctx *tctx, u64 now)
 
 		__sync_fetch_and_add(&nr_wait_type_n[ti], 1);
 		__sync_fetch_and_add(&nr_wait_type_ns[ti], wait);
-		if (wait > nr_wait_type_max[ti])
-			nr_wait_type_max[ti] = wait;
+		stat_max(&nr_wait_type_max[ti], wait);
 		if (wait > BABY_WAIT_SLOW_NS)
 			__sync_fetch_and_add(&nr_wait_type_slow[ti], 1);
 
@@ -254,8 +308,7 @@ __hidden void charge_wait(struct task_ctx *tctx, u64 now)
 
 		__sync_fetch_and_add(&nr_wait_lcri_n[li], 1);
 		__sync_fetch_and_add(&nr_wait_lcri_ns[li], wait);
-		if (wait > nr_wait_lcri_max[li])
-			nr_wait_lcri_max[li] = wait;
+		stat_max(&nr_wait_lcri_max[li], wait);
 		if (wait > BABY_WAIT_SLOW_NS)
 			__sync_fetch_and_add(&nr_wait_lcri_slow[li], 1);
 
@@ -270,8 +323,7 @@ __hidden void charge_wait(struct task_ctx *tctx, u64 now)
 
 			__sync_fetch_and_add(&nr_wait_wg_n[wi], 1);
 			__sync_fetch_and_add(&nr_wait_wg_ns[wi], wait);
-			if (wait > nr_wait_wg_max[wi])
-				nr_wait_wg_max[wi] = wait;
+			stat_max(&nr_wait_wg_max[wi], wait);
 			if (wait > BABY_WAIT_SLOW_NS)
 				__sync_fetch_and_add(&nr_wait_wg_slow[wi], 1);
 		}

@@ -83,10 +83,10 @@ fn fmt_wait_row<W: Write>(
         max_ns(max[1], n[1]),
         max_ns(max[2], n[2]),
         max_ns(max[3], n[3]),
-        slow[0],
-        slow[1],
-        slow[2],
-        slow[3],
+        slow.first().copied().unwrap_or(0),
+        slow.get(1).copied().unwrap_or(0),
+        slow.get(2).copied().unwrap_or(0),
+        slow.get(3).copied().unwrap_or(0),
     )?;
     if let Some((seat, shared)) = arr {
         write!(w, " arr(seat {} shared {})", seat, shared)?;
@@ -116,8 +116,10 @@ macro_rules! sub_fields {
     };
 }
 
-/// The named wait fields assume exactly four depth buckets.
-const _: () = assert!(WDEPTH == 4);
+/// The instrument widths the flattening assumes: WDEPTH is named by
+/// the row helpers, and the rest are pinned to the identity folds.
+const _: () =
+    assert!(WDEPTH == 4 && DIST == 8 && WCLS == 4 && WTYPE == 2 && WG == 10 && CENSUS == 8);
 
 /// One depth row of a flat depth-major array.
 fn row(a: &[u64], r: usize) -> [u64; WDEPTH] {
@@ -148,7 +150,8 @@ fn max_all(a: &[u64; WDEPTH * WCLS]) -> [u64; WDEPTH] {
 }
 
 /// One vector-width wait row: the wlcri rows and the wake-gate depth
-/// rows. The mean uses integer division, unlike the fixed-width rows.
+/// rows. The mean and the maximum go through the same helpers as the
+/// fixed-width rows, so a value prints the same wherever it appears.
 fn fmt_vec_wait<W: Write>(
     w: &mut W,
     tag: &str,
@@ -157,28 +160,8 @@ fn fmt_vec_wait<W: Write>(
     max: &[u64],
     slow: &[u64],
 ) -> Result<()> {
-    let mean: Vec<String> = ns
-        .iter()
-        .zip(n)
-        .map(|(ns, n)| {
-            if *n > 0 {
-                (ns / n / 1000).to_string()
-            } else {
-                "-".to_string()
-            }
-        })
-        .collect();
-    let maxs: Vec<String> = max
-        .iter()
-        .zip(n)
-        .map(|(m, n)| {
-            if *n > 0 {
-                m.to_string()
-            } else {
-                "-".to_string()
-            }
-        })
-        .collect();
+    let mean: Vec<String> = ns.iter().zip(n).map(|(ns, n)| mean_us(*ns, *n)).collect();
+    let maxs: Vec<String> = max.iter().zip(n).map(|(m, n)| max_ns(*m, *n)).collect();
     writeln!(
         w,
         "  {} n[{:?}] mean_us[{:?}] max_ns[{:?}] slow5ms[{:?}]",
@@ -655,10 +638,10 @@ impl WaitGateMiss {
         let lo = depth * WG;
         let hi = lo + WG;
         (
-            &self.n[lo..hi],
-            &self.ns[lo..hi],
-            &self.max[lo..hi],
-            &self.slow[lo..hi],
+            self.n.get(lo..hi).unwrap_or(&[]),
+            self.ns.get(lo..hi).unwrap_or(&[]),
+            self.max.get(lo..hi).unwrap_or(&[]),
+            self.slow.get(lo..hi).unwrap_or(&[]),
         )
     }
 }
@@ -695,8 +678,9 @@ impl Census {
     fn format<W: Write>(&self, w: &mut W) -> Result<()> {
         let pct = |v: &Vec<u64>, i: usize| -> String {
             let t: u64 = v.iter().sum();
+            let x = v.get(i).copied().unwrap_or(0);
             if t > 0 {
-                format!("{:.1}%", v[i] as f64 * 100.0 / t as f64)
+                format!("{:.1}%", x as f64 * 100.0 / t as f64)
             } else {
                 "-".into()
             }
@@ -1398,5 +1382,51 @@ mod tests {
             [100, 200, 300, 400]
         );
         assert_eq!(ty.rot_slow, vec![10, 20, 30, 40]);
+    }
+
+    #[test]
+    fn fmt_vec_wait_rounds_like_the_fixed_rows() {
+        // 1999ns over two waits is 0.9995us: the fixed-width rows print
+        // 1 for that, and the vector rows must not print 0 for it.
+        let mut out = Vec::new();
+        fmt_vec_wait(
+            &mut out,
+            "wg d0",
+            &[2, 0],
+            &[1_999, 0],
+            &[1_999, 0],
+            &[0, 0],
+        )
+        .unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("mean_us[[\"1\", \"-\"]]"), "{text}");
+    }
+
+    /// A short vector row must print zeros, not panic: the guard covers
+    /// a snapshot whose arrays are narrower than the instrument.
+    #[test]
+    fn short_wait_rows_format_without_panicking() {
+        let mut out = Vec::new();
+        fmt_vec_wait(&mut out, "wg short", &[1], &[1_000], &[1_000], &[0]).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("mean_us[[\"1\"]]"), "{text}");
+
+        let g = WaitGateMiss {
+            n: vec![1],
+            ns: vec![1_000],
+            max: vec![1_000],
+            slow: vec![0],
+        };
+        let (n, _, _, _) = g.row(3);
+        assert!(n.is_empty(), "a missing row reads as empty, not a panic");
+
+        let census = Census {
+            seat: vec![1, 2],
+            shared: vec![2, 1],
+        };
+        let mut out = Vec::new();
+        census.format(&mut out).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("seat["), "{text}");
     }
 }

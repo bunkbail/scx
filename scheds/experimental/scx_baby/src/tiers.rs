@@ -36,26 +36,38 @@ pub enum TierSource {
 ///
 /// The core-type fallback exists for platforms whose sysfs does not
 /// expose capacities. It keeps a split the topology claims only when
-/// the per-CPU hardware maximum frequencies corroborate it under a 85
-/// percent bar. The corroboration is the fake-tier guard: amd_pstate
-/// preferred-core rankings spread more than 30 percent across
-/// architecturally identical Zen cores, which passes scx_utils's 1.3x
-/// big/little heuristic and would otherwise engage the hybrid gates
-/// with fake tiers - stacking light wakes on lower-ranked same-speed
-/// cores and hiding the preferred cores behind the heavy pin.
-/// Frequency spread on those parts is under 8 percent, so the guard
-/// rejects them; real hybrids separate P from E clocks by 20 percent or
-/// more and pass.
+/// the clocks corroborate it under a 85 percent bar: the slowest big
+/// core against the fastest little one. That pair, rather than the
+/// extremes of the whole machine, is what makes one slow big core
+/// refute the split instead of letting a fast sibling carry it, while an
+/// LP island in the clocks corroborates only when the slowest big core
+/// is strictly faster than the fastest little one. The corroboration
+/// is the fake-tier guard: amd_pstate preferred-core rankings spread
+/// more than 30 percent across architecturally identical Zen cores,
+/// which passes scx_utils's 1.3x big/little heuristic and would
+/// otherwise engage the hybrid gates with fake tiers - stacking light
+/// wakes on lower-ranked same-speed cores and hiding the preferred
+/// cores behind the heavy pin. Frequency spread on those parts is
+/// under 8 percent, so the guard rejects them; real hybrids separate P
+/// from E clocks by 20 percent or more and pass.
 ///
-/// The LP split needs both a value below half of the little tier's top
-/// and below a third of the machine's top. The first bound is the old
-/// low-power-island test; the second keeps a real three-tier ARM
-/// little core (around 37 percent of the Prime clock) out of the LP
-/// set while an Intel LP-E island (around 32 percent) stays in it.
+/// The LP split needs one predicate per input, because a frequency
+/// does not scale with capacity and the capacity bounds cannot be
+/// reused on clocks. Given capacities, an island is below half of the
+/// little tier's top and below a third of the machine's top: the first
+/// bound is the old low-power-island test, the second keeps a real
+/// three-tier ARM little core (around 37 percent of the Prime clock)
+/// out of the LP set while an Intel LP-E island (around 32 percent)
+/// stays in it. Given clocks, an island is below 70 percent of the
+/// little tier's top clock: an LP-E at 2.5GHz is 57 percent of a
+/// 4.4GHz E core (the little tier's top clock) and stays in the LP
+/// set, while an E core stays above 70 percent of that same clock and
+/// stays in `little`.
 ///
-/// On a machine without a usable split every CPU is published as a big
-/// core (or, when the topology claims nothing but little cores, as
-/// little ones): either way one tier is empty and the hybrid gates are
+/// On a machine without a usable split every non-LP CPU is published as
+/// a big core, and an LP island stays separate in `lp`; a topology that
+/// claims nothing but little cores publishes those as little ones
+/// instead. Either way one tier is empty and the hybrid gates are
 /// statically false.
 pub fn classify(
     ids: &[usize],
@@ -78,7 +90,9 @@ pub fn classify(
             .map(|(id, _)| *id)
             .collect();
         let rest: Vec<usize> = ids.iter().filter(|id| !big.contains(id)).copied().collect();
-        let (little, lp) = split_lps(&rest, capacity, max_cap);
+        let (little, lp) = split_lps(&rest, capacity, |c, top| {
+            u64::from(c) * 2 < u64::from(top) && u64::from(c) * 3 < u64::from(max_cap)
+        });
         return (CoreClasses { big, little, lp }, TierSource::Capacity);
     }
 
@@ -93,30 +107,40 @@ pub fn classify(
         .copied()
         .collect();
 
-    let freqs: Vec<u32> = ids.iter().filter_map(|id| max_freq(*id)).collect();
-    let max_freq_cap = freqs.iter().copied().max().unwrap_or(0);
+    let max_freq_cap = ids.iter().filter_map(|id| max_freq(*id)).max().unwrap_or(0);
     let (little, lp) = if max_freq_cap > 0 {
-        split_lps(&rest, max_freq, max_freq_cap)
+        split_lps(&rest, max_freq, |c, top| {
+            u64::from(c) * 10 < u64::from(top) * 7
+        })
     } else {
-        split_lps(&rest, capacity, 0)
+        split_lps(&rest, capacity, |_, _| false)
     };
 
     if big.is_empty() || little.is_empty() {
         return (CoreClasses { big, little, lp }, TierSource::NoSplit);
     }
 
+    // The real spread across the claimed tiers: the slowest big core
+    // against the fastest little one. Extreme-of-pair, not
+    // extremes-of-machine: one big core no faster than the little tier
+    // has to refute the split, and a fast sibling must not mask it.
+    let big_freq = big.iter().filter_map(|id| max_freq(*id)).min();
+    let little_freq = little.iter().filter_map(|id| max_freq(*id)).max();
     let corroborated = matches!(
-        (freqs.iter().min(), freqs.iter().max()),
-        (Some(lo), Some(hi)) if u64::from(*lo) * 100 < u64::from(*hi) * 85
+        (big_freq, little_freq),
+        (Some(b), Some(l))
+            if u64::from(l) * 100 < u64::from(b) * 85 || (!lp.is_empty() && b > l)
     );
     if !corroborated {
         // A core-type split the clocks do not show is a ranking
         // artifact, not a hardware tier: refuse it and run homogeneous.
+        // An LP island is never folded into the one tier, so the mask
+        // the LP arms read keeps it out.
         return (
             CoreClasses {
-                big: ids.to_vec(),
+                big: ids.iter().filter(|id| !lp.contains(id)).copied().collect(),
                 little: Vec::new(),
-                lp: Vec::new(),
+                lp,
             },
             TierSource::NoSplit,
         );
@@ -134,22 +158,20 @@ pub fn classify(
 /// the direct-dispatch scan still run work there when nothing else
 /// fits. Only the tier assignment skips them.
 ///
-/// A core needs both bounds to be an island: below half of the little
-/// tier's top, and below a third of the machine's top. The second bound
-/// keeps the real little tier of a three-tier ARM SoC (about 37 percent
-/// of the Prime clock) in the little set while the Intel LP-E island
-/// (about 32 percent) stays out.
+/// `is_lp` carries the test for the input in hand: the dual capacity
+/// bound over capacities, the 70 percent clock bar over frequencies,
+/// and nothing at all when neither input exists.
 fn split_lps(
     rest: &[usize],
     cap: &impl Fn(usize) -> Option<u32>,
-    max_cap: u32,
+    is_lp: impl Fn(u32, u32) -> bool,
 ) -> (Vec<usize>, Vec<usize>) {
     let little_cap = rest.iter().filter_map(|id| cap(*id)).max();
     let mut little = Vec::new();
     let mut lp = Vec::new();
     for id in rest {
         match (cap(*id), little_cap) {
-            (Some(c), Some(top)) if c * 2 < top && c * 3 < max_cap => lp.push(*id),
+            (Some(c), Some(top)) if is_lp(c, top) => lp.push(*id),
             _ => little.push(*id),
         }
     }
@@ -433,5 +455,92 @@ mod tests {
                 assert!(cap.is_some_and(|c| c * 2 < little_cap && c * 3 < max_cap));
             }
         }
+    }
+
+    #[test]
+    fn arl_h_freq_fallback() {
+        // An ARL-H machine without cpu_capacity: P 4.9GHz, E 4.4GHz and
+        // an LP-E island at 2.5GHz. The clock bar puts the island in lp
+        // and keeps the E cores in little, and the island corroborates
+        // the split even though 4.4 against 4.9 is 90 percent and misses
+        // the capacity-shaped 85 percent bar.
+        let n = 14;
+        let mut bigs = vec![Some(true); 4];
+        bigs.extend(vec![Some(false); 10]);
+        let mut freqs = vec![Some(4_900_000u32); 4];
+        freqs.extend(vec![Some(4_400_000); 8]);
+        freqs.extend(vec![Some(2_500_000); 2]);
+        let (ids, capacity, is_big, max_freq) = fixture(vec![None; n], bigs, freqs);
+        let (classes, source) = classify(&ids, &capacity, &is_big, &max_freq);
+        assert_eq!(source, TierSource::CoreType);
+        assert_eq!(classes.big, (0..4).collect::<Vec<usize>>());
+        assert_eq!(classes.little, (4..12).collect::<Vec<usize>>());
+        assert_eq!(classes.lp, vec![12, 13]);
+    }
+
+    #[test]
+    fn mtl_freq_fallback() {
+        // MTL: P 4.8GHz, E 3.8GHz, LP-E 2.5GHz. The island is 66 percent
+        // of the E clock, under the 70 percent bar, and the E cores stay
+        // in little.
+        let n = 14;
+        let mut bigs = vec![Some(true); 4];
+        bigs.extend(vec![Some(false); 10]);
+        let mut freqs = vec![Some(4_800_000u32); 4];
+        freqs.extend(vec![Some(3_800_000); 8]);
+        freqs.extend(vec![Some(2_500_000); 2]);
+        let (ids, capacity, is_big, max_freq) = fixture(vec![None; n], bigs, freqs);
+        let (classes, source) = classify(&ids, &capacity, &is_big, &max_freq);
+        assert_eq!(source, TierSource::CoreType);
+        assert_eq!(classes.little, (4..12).collect::<Vec<usize>>());
+        assert_eq!(classes.lp, vec![12, 13]);
+    }
+
+    #[test]
+    fn slow_big_member_is_uncorroborated() {
+        // One big core no faster than the little tier: 4.2GHz against
+        // 4.0GHz is 95 percent, so the pair refutes the split even
+        // though the machine's 5.0GHz sibling spans 20 percent. The old
+        // min-over-everything rule accepted this machine.
+        let n = 4;
+        let mut bigs = vec![Some(true); 2];
+        bigs.extend(vec![Some(false); 2]);
+        let freqs = vec![
+            Some(5_000_000u32),
+            Some(4_200_000),
+            Some(4_000_000),
+            Some(4_000_000),
+        ];
+        let (ids, capacity, is_big, max_freq) = fixture(vec![None; n], bigs, freqs);
+        let (classes, source) = classify(&ids, &capacity, &is_big, &max_freq);
+        assert_eq!(source, TierSource::NoSplit);
+        assert_eq!(classes.big, (0..n).collect::<Vec<usize>>());
+        assert!(classes.little.is_empty() && classes.lp.is_empty());
+    }
+
+    #[test]
+    fn equal_clocks_with_an_lp_island_collapse_to_one_tier() {
+        // Two big and two little cores all at 4.4GHz, plus a 2.5GHz LP
+        // island. The pair does not clear the 85 percent bar (it is 100
+        // percent), and the LP set can no longer carry the split on its
+        // own because the big side is no faster than the little side.
+        // The uncorroborated branch must fold big + little into one
+        // tier and keep the island out of it.
+        let n = 5;
+        let mut bigs = vec![Some(true); 2];
+        bigs.extend(vec![Some(false); 3]);
+        let freqs = vec![
+            Some(4_400_000u32),
+            Some(4_400_000),
+            Some(4_400_000),
+            Some(4_400_000),
+            Some(2_500_000),
+        ];
+        let (ids, capacity, is_big, max_freq) = fixture(vec![None; n], bigs, freqs);
+        let (classes, source) = classify(&ids, &capacity, &is_big, &max_freq);
+        assert_eq!(source, TierSource::NoSplit);
+        assert_eq!(classes.big, vec![0, 1, 2, 3]);
+        assert!(classes.little.is_empty());
+        assert_eq!(classes.lp, vec![4]);
     }
 }
