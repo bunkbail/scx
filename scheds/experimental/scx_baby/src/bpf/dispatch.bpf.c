@@ -32,15 +32,20 @@ static __noinline bool seat_steal_one(s32 other, u32 lane, u64 now)
 	if (!READ_ONCE(seat_used[lane][oidx]))
 		return false;
 	if (!scx_bpf_dsq_nr_queued(dsq)) {
-		seat_used[lane][oidx] = 0;
+		WRITE_ONCE(seat_used[lane][oidx], 0);
+		if (scx_bpf_dsq_nr_queued(dsq))
+			WRITE_ONCE(seat_used[lane][oidx], 1);
 		return false;
 	}
 	if (!scx_bpf_dsq_move_to_local(dsq, 0))
 		return false;
 
 	seat_service_at[lane][oidx] = now;
-	if (!scx_bpf_dsq_nr_queued(dsq))
-		seat_used[lane][oidx] = 0;
+	if (!scx_bpf_dsq_nr_queued(dsq)) {
+		WRITE_ONCE(seat_used[lane][oidx], 0);
+		if (scx_bpf_dsq_nr_queued(dsq))
+			WRITE_ONCE(seat_used[lane][oidx], 1);
+	}
 	return true;
 }
 
@@ -679,13 +684,16 @@ void BPF_STRUCT_OPS(baby_dispatch, s32 cpu, struct task_struct *prev)
 			if (nr_little_cpus && nr_big_cpus) {
 				struct bpf_cpumask *mask = non_lp_cpumask;
 				struct bpf_cpumask *big = big_cpumask;
+				u64 nrr = READ_ONCE(nr_running);
 
+				if ((s64)nrr < 0)
+					nrr = 0;
 				if (mask &&
 				    !bpf_cpumask_empty(cast_mask(mask)))
 					no_steal = !bpf_cpumask_test_cpu(
 						cpu, cast_mask(mask));
 				if (!no_steal &&
-				    nr_running <= nr_little_cpus + 2 &&
+				    nrr <= nr_little_cpus + 2 &&
 				    big && !bpf_cpumask_empty(cast_mask(big)) &&
 				    bpf_cpumask_test_cpu(cpu, cast_mask(big)))
 					no_steal = true;

@@ -108,40 +108,62 @@ tick_saturation_gate(struct task_struct *p, struct task_ctx *tctx, u64 now)
 				cri = true;
 				warm = true;
 			} else {
-				/*
-				 * Only a head this CPU can pull justifies
-				 * cutting its resident: a pinned waiter
-				 * would otherwise have every CPU on the
-				 * node preempt for work none of them can
-				 * serve.
-				 */
-				struct task_struct *head =
-					dsq_peek_allowed(plain_1x ? (u64)node :
-							 fl_node2dsq(node), cpu);
+				bool shield_live = game_pin &&
+						   READ_ONCE(pin_shield_n);
 
-				if (head) {
-					u32 idx = (u32)node &
-						  (BABY_NODE_CLOCK_NR - 1);
-					u32 pid = (u32)head->pid;
-					u64 now32 = (u32)now | 1;
-					u64 claim = ((u64)pid << 32) | now32;
-					u64 old = node_preempt_claim[idx];
+				if (!(shield_live && pin_owns_cpu(cpu, p))) {
+					/*
+					 * Only a head this CPU can pull
+					 * justifies cutting its resident: a
+					 * pinned waiter would otherwise have
+					 * every CPU on the node preempt for
+					 * work none of them can serve.
+					 */
+					struct task_struct *head =
+						dsq_peek_allowed(
+							plain_1x ? (u64)node :
+							fl_node2dsq(node), cpu);
 
 					/*
-					 * Same waiter and inside the
-					 * quiet window: another CPU is
-					 * already in flight for it.
-					 * A new head, or a stale claim,
-					 * may claim at once.
+					 * A pinned resident already holds
+					 * this CPU and no other thread may
+					 * cut it from under the pin; and a
+					 * head that could be cut is never
+					 * the pinned pair itself, which the
+					 * shield would refuse to serve
+					 * elsewhere.
 					 */
-					if (old == 0 ||
-					    (u32)(old >> 32) != pid ||
-					    (u32)(now32 - (u32)old) >=
-						    BABY_TICK_PREEMPT_FALLBACK_NS) {
-						if (__sync_bool_compare_and_swap(
-							    &node_preempt_claim[idx],
-							    old, claim))
-							cri = true;
+					if (head && shield_live &&
+					    is_cpu_shielded(cpu, now) &&
+					    !is_pcpu_task(head) &&
+					    !pin_wholly_shielded(head))
+						head = NULL;
+
+					if (head) {
+						u32 idx = (u32)node &
+						  (BABY_NODE_CLOCK_NR - 1);
+						u32 pid = (u32)head->pid;
+						u64 now32 = (u32)now | 1;
+						u64 claim = ((u64)pid << 32) |
+							    now32;
+						u64 old = node_preempt_claim[idx];
+
+						/*
+						 * Same waiter and inside the
+						 * quiet window: another CPU is
+						 * already in flight for it.
+						 * A new head, or a stale
+						 * claim, may claim at once.
+						 */
+						if (old == 0 ||
+						    (u32)(old >> 32) != pid ||
+						    (u32)(now32 - (u32)old) >=
+							BABY_TICK_PREEMPT_FALLBACK_NS) {
+							if (__sync_bool_compare_and_swap(
+								    &node_preempt_claim[idx],
+								    old, claim))
+								cri = true;
+						}
 					}
 				}
 			}
@@ -289,6 +311,7 @@ s32 BPF_STRUCT_OPS(baby_select_cpu, struct task_struct *p,
 	bool is_idle = false;
 	s32 cpu;
 	u64 now = bpf_ktime_get_ns();
+	u64 nrr = READ_ONCE(nr_running);
 
 	/*
 	 * The miss reason always describes the most recent wake. Reset it
@@ -304,6 +327,15 @@ s32 BPF_STRUCT_OPS(baby_select_cpu, struct task_struct *p,
 		tctx->wake_gate_miss = BABY_WG_NO_GATE;
 		roll_burst_window(tctx, now);
 	}
+
+	/*
+	 * The compaction gate below reads the runnable count once, and
+	 * clamps it: the add and sub pair can underflow between reads,
+	 * and a wrapped count would disengage the gate at exactly the
+	 * load it exists for.
+	 */
+	if ((s64)nrr < 0)
+		nrr = 0;
 
 	/*
 	 * A pinned thread wakes straight onto its own core: the slot
@@ -335,7 +367,7 @@ s32 BPF_STRUCT_OPS(baby_select_cpu, struct task_struct *p,
 	 * saturation.
 	 */
 	if (!plain && tctx && nr_little_cpus && nr_big_cpus &&
-	    nr_running <= nr_little_cpus + 2) {
+	    nrr <= nr_little_cpus + 2) {
 		bool big_pin = is_heavy_proven(tctx) && !is_foreground(tctx);
 
 		cpu = big_pin ? pick_idle_pref(p, prev_cpu, big_cpumask)
@@ -409,7 +441,7 @@ s32 BPF_STRUCT_OPS(baby_select_cpu, struct task_struct *p,
 			 * context untouched.
 			 */
 			{
-				u64 ran_at = cpu_state[pidx].running_at;
+				u64 ran_at = READ_ONCE(cpu_state[pidx].running_at);
 
 				if (ran_at &&
 				    (s64)(now - ran_at) >=
@@ -565,7 +597,8 @@ s32 BPF_STRUCT_OPS(baby_select_cpu, struct task_struct *p,
 		}
 
 		curr = __COMPAT_scx_bpf_cpu_curr(prev_cpu);
-		if (!curr || curr == p || (curr->flags & PF_IDLE)) {
+		if (!curr || curr == p || (curr->flags & PF_IDLE) ||
+		    is_pcpu_task(curr)) {
 			tctx->wake_gate_miss = BABY_WG_M4_DEGEN;
 			return cpu;
 		}
@@ -590,7 +623,7 @@ s32 BPF_STRUCT_OPS(baby_select_cpu, struct task_struct *p,
 			return cpu;
 		}
 
-		ran_at = cpu_state[pcpu_idx].running_at;
+		ran_at = READ_ONCE(cpu_state[pcpu_idx].running_at);
 		if (!ran_at ||
 		    (s64)(now - ran_at) <
 		    (s64)(plain_wake ? PLAIN_WAKE_PROTECT_NS :

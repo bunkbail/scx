@@ -268,8 +268,8 @@ __hidden bool balance_try_warm_seat(struct task_struct *p, struct task_ctx *tctx
 				    rctx && !is_lat_cri(rctx)) {
 					u32 sidx = (u32)target &
 						   (BABY_MAX_CPUS - 1);
-					u64 ran_at =
-						cpu_state[sidx].running_at;
+					u64 ran_at = READ_ONCE(
+						cpu_state[sidx].running_at);
 
 					preempt = !is_pcpu_task(res) &&
 						  p->static_prio <=

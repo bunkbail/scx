@@ -42,12 +42,83 @@ static __always_inline struct pin_slot *pin_slot_find(u32 pid, u32 *key)
 {
 	struct pin_slot *slot = pin_slot_get(key);
 
-	if (slot && slot->pid == pid)
+	if (slot && READ_ONCE(slot->pid) == pid)
 		return slot;
 
 	*key = 1;
 	slot = pin_slot_get(key);
-	return (slot && slot->pid == pid) ? slot : NULL;
+	return (slot && READ_ONCE(slot->pid) == pid) ? slot : NULL;
+}
+
+/*
+ * The snapshot a lock-free reader takes of one slot. It pairs the
+ * fields under the seq seqlock, so a caller may trust a pid and a home
+ * CPU that came from the same owner even while the slot changes hands.
+ * @seq carries the even value the copy was taken under, so a takeover
+ * can lock the slot only if nothing has changed since.
+ * A failed copy is a miss, not a retry: the caller gives up the round.
+ */
+struct pin_slot_snap {
+	u32 pid;
+	u32 seq;
+	u32 tgid;
+	s32 home_cpu;
+	s32 sib_cpu;
+	u32 duty_q10;
+	u32 core_id;
+	u64 last_seen_ns;
+};
+
+/*
+ * Take the slot for a writer: an even seq is idle, and the CAS moves
+ * it to the next odd value. A writer never spins; the claim simply
+ * fails and the caller gives up its round.
+ */
+static __always_inline bool pin_slot_lock(struct pin_slot *slot)
+{
+	u32 v = READ_ONCE(slot->seq);
+
+	if (v & 1)
+		return false;
+	return __sync_val_compare_and_swap(&slot->seq, v, v + 1) == v;
+}
+
+static __always_inline void pin_slot_unlock(struct pin_slot *slot)
+{
+	__sync_fetch_and_add(&slot->seq, 1);
+}
+
+/*
+ * Copy @slot into @out. The first read must be even, and the second
+ * must return the same value: any store the writer made in between
+ * bumps seq, which rejects the copy.
+ *
+ * Out of line, because a caller that inlines it carries a full seqlock
+ * copy and the verifier charges that copy to every program that reaches
+ * the caller. Each caller initialises @out first, so a rejected copy
+ * leaves a defined struct rather than an unwritten stack buffer.
+ */
+static __noinline bool pin_slot_snap(struct pin_slot *slot,
+				     struct pin_slot_snap *out)
+{
+	u32 v1 = __sync_fetch_and_add(&slot->seq, 0);
+
+	if (v1 & 1)
+		return false;
+
+	out->pid = READ_ONCE(slot->pid);
+	out->tgid = READ_ONCE(slot->tgid);
+	out->home_cpu = READ_ONCE(slot->home_cpu);
+	out->sib_cpu = READ_ONCE(slot->sib_cpu);
+	out->duty_q10 = READ_ONCE(slot->duty_q10);
+	out->core_id = READ_ONCE(slot->core_id);
+	out->last_seen_ns = READ_ONCE(slot->last_seen_ns);
+
+	if (__sync_fetch_and_add(&slot->seq, 0) != v1)
+		return false;
+
+	out->seq = v1;
+	return true;
 }
 
 /*
@@ -55,20 +126,34 @@ static __always_inline struct pin_slot *pin_slot_find(u32 pid, u32 *key)
  * the instant the task leaves the CPU, so this is where a 20 ms window
  * that must cover an inter-frame gap has to start; the enqueue and wake
  * stamps that follow keep it open while the thread is busy.
+ *
+ * The refresh is conditional on the slot's home still being legal for
+ * this task: a home its affinity no longer allows is a slot the next
+ * window gives back, and re-stamping it would keep the shield up for a
+ * CPU the owner can never run on.
  */
 __hidden __noinline void pin_stopping_stamp(struct task_struct *p, u64 now)
 {
 	struct pin_slot *slot;
 	u32 key = 0, pid = (u32)p->pid;
+	s32 home;
 
 	slot = pin_slot_get(&key);
-	if (slot && READ_ONCE(slot->pid) == pid)
-		slot->active_until = now + pin_grace_ns;
+	if (slot && READ_ONCE(slot->pid) == pid) {
+		home = READ_ONCE(slot->home_cpu);
+		if (home >= 0 && (u32)home < nr_cpu_ids &&
+		    bpf_cpumask_test_cpu(home, p->cpus_ptr))
+			WRITE_ONCE(slot->active_until, now + pin_grace_ns);
+	}
 
 	key = 1;
 	slot = pin_slot_get(&key);
-	if (slot && READ_ONCE(slot->pid) == pid)
-		slot->active_until = now + pin_grace_ns;
+	if (slot && READ_ONCE(slot->pid) == pid) {
+		home = READ_ONCE(slot->home_cpu);
+		if (home >= 0 && (u32)home < nr_cpu_ids &&
+		    bpf_cpumask_test_cpu(home, p->cpus_ptr))
+			WRITE_ONCE(slot->active_until, now + pin_grace_ns);
+	}
 }
 
 /*
@@ -77,12 +162,12 @@ __hidden __noinline void pin_stopping_stamp(struct task_struct *p, u64 now)
  * enqueue paths test, and the count that gates them. Only a claim, a
  * takeover or a release calls this; the hot paths read what it left.
  *
- * The byte array and the count come first, from the two slots, and the
- * mask is then written once per CPU to its final value: eligible and
- * not shielded. Setting every bit and clearing the shielded ones
- * afterwards would leave a window in which a concurrent wake sees a
- * home as available, and two racing rebuilds could each clear only
- * their own slot's bits and leave the other's home in the mask.
+ * The byte array is filled from the two slots, and the mask is then
+ * written once per CPU to its final value: eligible and not shielded.
+ * Setting every bit and clearing the shielded ones afterwards would
+ * leave a window in which a concurrent wake sees a home as available,
+ * and two racing rebuilds could each clear only their own slot's bits
+ * and leave the other's home in the mask.
  *
  * The mask is re-derived from non_lp_cpumask rather than from a full
  * set, so the LP exclusion the tier masks encode survives a rebuild
@@ -92,6 +177,15 @@ __hidden __noinline void pin_stopping_stamp(struct task_struct *p, u64 now)
  *
  * The new record is built in a local array and published at the end,
  * so the shield never reads as absent for the length of the rebuild.
+ *
+ * Two callers must not interleave their stores into that array: the
+ * record would name one slot's home and the other slot's stale one.
+ * pin_rebuild_lock makes one caller the builder and the others raise
+ * pin_rebuild_dirty instead of waiting. The builder clears the flag
+ * before its one pass and rebuilds in that pass, so a change made
+ * while it was building stays raised and is picked up by the 1 Hz
+ * rescue timer's rebuild, which is also what heals a record lost to
+ * two racing claims.
  */
 __hidden __noinline void pin_mask_rebuild(void)
 {
@@ -99,48 +193,48 @@ __hidden __noinline void pin_mask_rebuild(void)
 	const struct cpumask *non_lp;
 	struct pin_slot *slot;
 	u8 next_shield[BABY_MAX_CPUS];
-	bool use_non_lp;
 	u32 key = 0, i, next_n = 0;
+
+	WRITE_ONCE(pin_rebuild_dirty, 1);
+	if (__sync_val_compare_and_swap(&pin_rebuild_lock, 0, 1))
+		return;
+	if (__sync_val_compare_and_swap(&pin_rebuild_dirty, 1, 0) != 1)
+		goto out_unlock;
 
 	bpf_rcu_read_lock();
 	mask = pin_worker_cpumask;
 	non_lp = cast_mask(non_lp_cpumask);
-	use_non_lp = non_lp && !bpf_cpumask_empty(non_lp);
+	if (non_lp && bpf_cpumask_empty(non_lp))
+		non_lp = NULL;
 
 	__builtin_memset(next_shield, 0, sizeof(next_shield));
 
 	slot = pin_slot_get(&key);
-	if (slot && slot->pid) {
-		if (slot->home_cpu >= 0 && (u32)slot->home_cpu < nr_cpu_ids) {
-			next_shield[(u32)slot->home_cpu &
-				    (BABY_MAX_CPUS - 1)] = 1;
-			next_n++;
-		}
-		if (slot->sib_cpu >= 0 && (u32)slot->sib_cpu < nr_cpu_ids) {
-			next_shield[(u32)slot->sib_cpu &
-				    (BABY_MAX_CPUS - 1)] = 1;
-			next_n++;
-		}
+	if (slot && READ_ONCE(slot->pid)) {
+		s32 h = READ_ONCE(slot->home_cpu);
+		s32 s = READ_ONCE(slot->sib_cpu);
+
+		if (h >= 0 && (u32)h < nr_cpu_ids)
+			next_shield[(u32)h & (BABY_MAX_CPUS - 1)] = 1;
+		if (s >= 0 && (u32)s < nr_cpu_ids)
+			next_shield[(u32)s & (BABY_MAX_CPUS - 1)] = 1;
 	}
 
 	key = 1;
 	slot = pin_slot_get(&key);
-	if (slot && slot->pid) {
-		if (slot->home_cpu >= 0 && (u32)slot->home_cpu < nr_cpu_ids) {
-			next_shield[(u32)slot->home_cpu &
-				    (BABY_MAX_CPUS - 1)] = 1;
-			next_n++;
-		}
-		if (slot->sib_cpu >= 0 && (u32)slot->sib_cpu < nr_cpu_ids) {
-			next_shield[(u32)slot->sib_cpu &
-				    (BABY_MAX_CPUS - 1)] = 1;
-			next_n++;
-		}
+	if (slot && READ_ONCE(slot->pid)) {
+		s32 h = READ_ONCE(slot->home_cpu);
+		s32 s = READ_ONCE(slot->sib_cpu);
+
+		if (h >= 0 && (u32)h < nr_cpu_ids)
+			next_shield[(u32)h & (BABY_MAX_CPUS - 1)] = 1;
+		if (s >= 0 && (u32)s < nr_cpu_ids)
+			next_shield[(u32)s & (BABY_MAX_CPUS - 1)] = 1;
 	}
 
 	if (mask) {
 		bpf_for(i, 0, BABY_MAX_CPUS) {
-			if ((!use_non_lp ||
+			if ((!non_lp ||
 			     (i < nr_cpu_ids &&
 			      bpf_cpumask_test_cpu(i, non_lp))) &&
 			    !next_shield[i])
@@ -156,10 +250,17 @@ __hidden __noinline void pin_mask_rebuild(void)
 	 * rebuild takes the shield down between two wakeups, which is
 	 * exactly the window a worker needs to land on a held core.
 	 */
-	bpf_for(i, 0, BABY_MAX_CPUS)
-		pin_shield_cpu[i] = next_shield[i];
+	bpf_for(i, 0, BABY_MAX_CPUS) {
+		u8 v = next_shield[i];
+
+		pin_shield_cpu[i] = v;
+		next_n += v;
+	}
 	WRITE_ONCE(pin_shield_n, next_n);
 	bpf_rcu_read_unlock();
+
+out_unlock:
+	__sync_fetch_and_sub(&pin_rebuild_lock, 1);
 }
 
 /*
@@ -268,30 +369,64 @@ static __noinline u32 pin_busy_sample(u64 now)
 }
 
 /*
+ * Wake both CPUs of a slot with the record already naming them free:
+ * an idle CPU does not call dispatch() until something wakes it, so
+ * the seat a claim or a release just changed has to be woken once.
+ */
+static __noinline void pin_kick_if_valid(s32 home, s32 sib)
+{
+	if (home >= 0 && (u32)home < nr_cpu_ids)
+		scx_bpf_kick_cpu(home, SCX_KICK_IDLE);
+	if (sib >= 0 && (u32)sib < nr_cpu_ids)
+		scx_bpf_kick_cpu(sib, SCX_KICK_IDLE);
+}
+
+/*
+ * A takeover leaves the previous owner running on a core the record no
+ * longer names: wake those CPUs so it is re-placed instead of waiting
+ * out a slice on a core it must leave. A CPU the new claim keeps needs
+ * no wake of its own.
+ */
+static __noinline void pin_kick_displaced(s32 old_home, s32 old_sib,
+					  s32 home, s32 sib)
+{
+	if (old_home >= 0 && (u32)old_home < nr_cpu_ids &&
+	    old_home != home && old_home != sib)
+		scx_bpf_kick_cpu(old_home, SCX_KICK_IDLE);
+	if (old_sib >= 0 && (u32)old_sib < nr_cpu_ids &&
+	    old_sib != home && old_sib != sib)
+		scx_bpf_kick_cpu(old_sib, SCX_KICK_IDLE);
+}
+
+/*
  * Claim @slot for @p. A free slot is taken at once; a live one only by
  * a task whose duty beats the owner's by the challenger margin across
  * the whole streak window, and a stale one by anyone. The margin is a
  * single window's figure, so requiring it once would let two tasks of
  * nearly equal weight trade the slot every window while a game ramps,
  * and every trade costs a mask rebuild and a migration. The CAS is what
- * arbitrates between competing claimants: it must still hold the pid
- * this reader saw, or the claim is lost and the caller stops.
+ * arbitrates between competing claimants: it must still hold the seq
+ * this reader's snapshot saw, so any owner write in between loses the
+ * claim.
  */
 static __noinline bool pin_slot_take(struct pin_slot *slot,
 				     struct task_struct *p,
 				     struct task_ctx *tctx, u64 now,
 				     u32 busy, s32 other_home)
 {
+	struct pin_slot_snap snap = {};
 	u32 pid = (u32)p->pid;
-	u32 old = READ_ONCE(slot->pid);
-	s32 home, sib;
+	s32 home, sib, old_home, old_sib;
+	bool had_old;
 
-	if (old == pid)
+	if (!pin_slot_snap(slot, &snap))
 		return false;
-	if (old != 0 &&
-	    (s64)(now - READ_ONCE(slot->last_seen_ns)) <=
-	    (s64)BABY_PIN_STALE_NS &&
-	    (tctx->duty_q10 <= READ_ONCE(slot->duty_q10) + BABY_PIN_CHALLENGER ||
+
+	if (snap.pid == pid)
+		return false;
+	if (snap.pid != 0 &&
+	    (s64)(now - snap.last_seen_ns) <= (s64)BABY_PIN_STALE_NS &&
+	    (tctx->duty_q10 <= snap.duty_q10 + BABY_PIN_CHALLENGER ||
 	     tctx->pin_streak < BABY_PIN_STREAK_NEED))
 		return false;
 
@@ -300,24 +435,32 @@ static __noinline bool pin_slot_take(struct pin_slot *slot,
 		return false;
 	sib = cpu_smt_sibling(home);
 
-	if (__sync_val_compare_and_swap(&slot->pid, old, pid) != old)
+	/* Lock only if nothing changed since the snapshot. */
+	if (__sync_val_compare_and_swap(&slot->seq, snap.seq,
+					snap.seq + 1) != snap.seq)
 		return false;
 
+	had_old = snap.pid != 0;
+	old_home = READ_ONCE(slot->home_cpu);
+	old_sib = READ_ONCE(slot->sib_cpu);
+
 	/*
-	 * The claim is ours; fill the rest. A reader that matched the pid
-	 * between the CAS and the stores may take one placement from the
-	 * old fields, which is why home_cpu is always a CPU id this
-	 * scheduler wrote and every reader bounds-checks it.
+	 * Clear the pid and publish it last, with the odd seq covering the
+	 * whole fill: a reader either sees the old claim intact, or backs
+	 * off on the odd seq, or sees every field of this one.
 	 */
-	slot->tgid = (u32)p->tgid;
-	slot->home_cpu = home;
-	slot->sib_cpu = sib;
-	slot->duty_q10 = tctx->duty_q10;
-	slot->busy_q10 = busy;
-	slot->core_id = topo_core[(u32)home & (BABY_MAX_CPUS - 1)];
-	slot->last_seen_ns = now;
-	slot->active_until = now + pin_grace_ns;
-	slot->nr_enq = 0;
+	WRITE_ONCE(slot->pid, 0);
+	WRITE_ONCE(slot->tgid, (u32)p->tgid);
+	WRITE_ONCE(slot->home_cpu, home);
+	WRITE_ONCE(slot->sib_cpu, sib);
+	WRITE_ONCE(slot->duty_q10, tctx->duty_q10);
+	WRITE_ONCE(slot->busy_q10, busy);
+	WRITE_ONCE(slot->core_id, topo_core[(u32)home & (BABY_MAX_CPUS - 1)]);
+	WRITE_ONCE(slot->last_seen_ns, now);
+	WRITE_ONCE(slot->active_until, now + pin_grace_ns);
+	WRITE_ONCE(slot->nr_enq, 0);
+	WRITE_ONCE(slot->pid, pid);
+	pin_slot_unlock(slot);
 
 	pin_mask_rebuild();
 
@@ -340,9 +483,10 @@ static __noinline bool pin_slot_take(struct pin_slot *slot,
 	 * task parked in its seat by an earlier claim would otherwise sit
 	 * there unwatched.
 	 */
-	scx_bpf_kick_cpu(home, SCX_KICK_IDLE);
-	if (sib >= 0)
-		scx_bpf_kick_cpu(sib, SCX_KICK_IDLE);
+	pin_kick_if_valid(home, sib);
+
+	if (had_old)
+		pin_kick_displaced(old_home, old_sib, home, sib);
 	return true;
 }
 
@@ -363,7 +507,7 @@ static __noinline void pin_try_promote(struct task_struct *p,
 {
 	struct pin_slot *slot0, *slot1;
 	u32 busy, key = 0;
-	s32 other;
+	s32 other = -1;
 
 	busy = pin_busy_sample(now);
 
@@ -378,19 +522,39 @@ static __noinline void pin_try_promote(struct task_struct *p,
 	 * slot 0's home, so without this the two claims do not see each
 	 * other.
 	 */
-	other = (slot1 && READ_ONCE(slot1->pid)) ? slot1->home_cpu : -1;
-	if (slot0 && tctx->pin_streak >= BABY_PIN_STREAK_NEED &&
-	    pin_slot_take(slot0, p, tctx, now, busy, other))
+	bool try0 = slot0 && tctx->pin_streak >= BABY_PIN_STREAK_NEED;
+
+	/*
+	 * Slot 1's own position has to come from one coherent copy. A
+	 * raced snapshot leaves the other core unknown, and a slot 0
+	 * claim made without it could land on the core slot 1 holds.
+	 */
+	if (slot1) {
+		struct pin_slot_snap s1 = {};
+
+		if (!pin_slot_snap(slot1, &s1))
+			try0 = false;
+		else
+			other = s1.pid ? s1.home_cpu : -1;
+	}
+
+	if (try0 && pin_slot_take(slot0, p, tctx, now, busy, other))
 		return;
 
 	if (pin_max < 2 || !slot0 || !slot1)
 		return;
-	if (!READ_ONCE(slot0->pid) ||
-	    READ_ONCE(slot0->tgid) != (u32)p->tgid ||
-	    tctx->pin_streak < BABY_PIN_STREAK_NEED || busy > BABY_PIN_BUSY_MAX)
-		return;
 
-	other = slot0->home_cpu;
+	{
+		struct pin_slot_snap s0 = {};
+
+		if (!pin_slot_snap(slot0, &s0) || !s0.pid ||
+		    s0.tgid != (u32)p->tgid ||
+		    tctx->pin_streak < BABY_PIN_STREAK_NEED ||
+		    busy > BABY_PIN_BUSY_MAX)
+			return;
+		other = s0.home_cpu;
+	}
+
 	pin_slot_take(slot1, p, tctx, now, busy, other);
 }
 
@@ -406,6 +570,7 @@ __hidden __noinline void pin_account(struct task_struct *p,
 				     struct task_ctx *tctx, u64 now)
 {
 	struct pin_slot *slot;
+	struct pin_slot_snap s0 = {};
 	u64 raw;
 	u32 duty, key = 0;
 
@@ -431,39 +596,63 @@ __hidden __noinline void pin_account(struct task_struct *p,
 	 * first window on.
 	 */
 	slot = pin_slot_get(&key);
-	if (!slot || slot->pid != (u32)p->pid) {
+	if (!slot || READ_ONCE(slot->pid) != (u32)p->pid) {
 		key = 1;
 		slot = pin_slot_get(&key);
-		if (!slot || slot->pid != (u32)p->pid)
+		if (!slot || READ_ONCE(slot->pid) != (u32)p->pid)
 			slot = NULL;
 	}
 	if (slot) {
 		/*
 		 * Slot 1 is reserved for a second thread of slot 0's
-		 * process. When slot 0 changes hands to another process
-		 * the pair no longer describes one game, so the second
-		 * slot's owner gives it back at its next window instead of
-		 * holding a core for a process that no longer owns the
-		 * first.
+		 * process. When slot 0 changes hands to another process,
+		 * or its home lands on slot 1's core, the pair no longer
+		 * describes two cores of one game, so the second slot's
+		 * owner gives it back at its next window instead of
+		 * holding a core for a pair that no longer exists.
 		 */
 		bool pair_lost = false;
+		s32 cur_home, old_home, old_sib;
+		bool bad_aff;
 
 		if (key == 1) {
 			u32 zero = 0;
 			struct pin_slot *slot0 = pin_slot_get(&zero);
 
-			pair_lost = slot0 && READ_ONCE(slot0->pid) &&
-				    READ_ONCE(slot0->tgid) != (u32)p->tgid;
+			if (slot0 && pin_slot_snap(slot0, &s0))
+				pair_lost = s0.pid &&
+					(s0.tgid != (u32)p->tgid ||
+					 (s0.home_cpu >= 0 &&
+					  (u32)s0.home_cpu < nr_cpu_ids &&
+					  topo_core[(u32)s0.home_cpu &
+						    (BABY_MAX_CPUS - 1)] ==
+					  READ_ONCE(slot->core_id)));
 		}
 
-		if (duty < BABY_PIN_RELEASE0 || pair_lost) {
-			__sync_val_compare_and_swap(&slot->pid, (u32)p->pid,
-						    0);
+		if (!pin_slot_lock(slot))
+			return;
+		if (READ_ONCE(slot->pid) != (u32)p->pid) {
+			pin_slot_unlock(slot);
+			return;
+		}
+
+		cur_home = slot->home_cpu;
+		bad_aff = cur_home < 0 || (u32)cur_home >= nr_cpu_ids ||
+			  !bpf_cpumask_test_cpu(cur_home, p->cpus_ptr);
+
+		if (duty < BABY_PIN_RELEASE0 || pair_lost || bad_aff) {
+			old_home = cur_home;
+			old_sib = slot->sib_cpu;
+			WRITE_ONCE(slot->pid, 0);
+			pin_slot_unlock(slot);
+
 			pin_mask_rebuild();
+			pin_kick_if_valid(old_home, old_sib);
 		} else {
-			slot->duty_q10 = duty;
-			slot->last_seen_ns = now;
-			slot->active_until = now + pin_grace_ns;
+			WRITE_ONCE(slot->duty_q10, duty);
+			WRITE_ONCE(slot->last_seen_ns, now);
+			WRITE_ONCE(slot->active_until, now + pin_grace_ns);
+			pin_slot_unlock(slot);
 		}
 		return;
 	}
@@ -480,7 +669,7 @@ __hidden __noinline void pin_account(struct task_struct *p,
 /*
  * Whether @cpu is the home of @p's active slot.
  */
-__hidden bool pin_owns_cpu(s32 cpu, const struct task_struct *p)
+__hidden __noinline bool pin_owns_cpu(s32 cpu, const struct task_struct *p)
 {
 	struct pin_slot *slot;
 	u32 key = 0;
@@ -489,12 +678,14 @@ __hidden bool pin_owns_cpu(s32 cpu, const struct task_struct *p)
 		return false;
 
 	slot = pin_slot_get(&key);
-	if (slot && slot->pid == (u32)p->pid && slot->home_cpu == cpu)
+	if (slot && READ_ONCE(slot->pid) == (u32)p->pid &&
+	    READ_ONCE(slot->home_cpu) == cpu)
 		return true;
 
 	key = 1;
 	slot = pin_slot_get(&key);
-	if (slot && slot->pid == (u32)p->pid && slot->home_cpu == cpu)
+	if (slot && READ_ONCE(slot->pid) == (u32)p->pid &&
+	    READ_ONCE(slot->home_cpu) == cpu)
 		return true;
 	return false;
 }
@@ -508,6 +699,7 @@ __hidden __noinline bool is_cpu_shielded(s32 cpu, u64 now)
 {
 	struct task_struct *curr;
 	struct pin_slot *slot;
+	s32 home;
 	u32 key = 0;
 
 	if (cpu < 0 || (u32)cpu >= nr_cpu_ids)
@@ -522,31 +714,37 @@ __hidden __noinline bool is_cpu_shielded(s32 cpu, u64 now)
 		return false;
 
 	slot = pin_slot_get(&key);
-	if (slot && slot->pid && (slot->home_cpu == cpu || slot->sib_cpu == cpu)) {
-		if ((s64)(now - slot->active_until) <= 0)
+	if (slot && READ_ONCE(slot->pid) &&
+	    (READ_ONCE(slot->home_cpu) == cpu ||
+	     READ_ONCE(slot->sib_cpu) == cpu)) {
+		if ((s64)(now - READ_ONCE(slot->active_until)) <= 0)
 			return true;
 		/*
 		 * The home is bounds-checked before it reaches the helper:
-		 * a slot's fields are written after its pid, so a racy
-		 * snapshot can pair a live pid with a home the previous
-		 * owner wrote, and an out-of-range CPU there would make
-		 * the kernel abort the scheduler.
+		 * the fields are read one at a time, so a slot that changed
+		 * hands between two of them can pair a live pid with a home
+		 * the previous owner wrote, and an out-of-range CPU there
+		 * would make the kernel abort the scheduler.
 		 */
-		if ((u32)slot->home_cpu < nr_cpu_ids) {
-			curr = __COMPAT_scx_bpf_cpu_curr(slot->home_cpu);
-			if (curr && (u32)curr->pid == slot->pid)
+		home = READ_ONCE(slot->home_cpu);
+		if ((u32)home < nr_cpu_ids) {
+			curr = __COMPAT_scx_bpf_cpu_curr(home);
+			if (curr && (u32)curr->pid == READ_ONCE(slot->pid))
 				return true;
 		}
 	}
 
 	key = 1;
 	slot = pin_slot_get(&key);
-	if (slot && slot->pid && (slot->home_cpu == cpu || slot->sib_cpu == cpu)) {
-		if ((s64)(now - slot->active_until) <= 0)
+	if (slot && READ_ONCE(slot->pid) &&
+	    (READ_ONCE(slot->home_cpu) == cpu ||
+	     READ_ONCE(slot->sib_cpu) == cpu)) {
+		if ((s64)(now - READ_ONCE(slot->active_until)) <= 0)
 			return true;
-		if ((u32)slot->home_cpu < nr_cpu_ids) {
-			curr = __COMPAT_scx_bpf_cpu_curr(slot->home_cpu);
-			if (curr && (u32)curr->pid == slot->pid)
+		home = READ_ONCE(slot->home_cpu);
+		if ((u32)home < nr_cpu_ids) {
+			curr = __COMPAT_scx_bpf_cpu_curr(home);
+			if (curr && (u32)curr->pid == READ_ONCE(slot->pid))
 				return true;
 		}
 	}
@@ -567,11 +765,11 @@ static __noinline bool pin_pid_active(u32 pid)
 		return false;
 
 	slot = pin_slot_get(&key);
-	if (slot && slot->pid == pid)
+	if (slot && READ_ONCE(slot->pid) == pid)
 		return true;
 	key = 1;
 	slot = pin_slot_get(&key);
-	return slot && slot->pid == pid;
+	return slot && READ_ONCE(slot->pid) == pid;
 }
 
 /*
@@ -602,12 +800,12 @@ __hidden __noinline bool pin_enqueue_pinned(struct task_struct *p,
 	 * placement: fall back to the shared queue and let the next
 	 * window drop the slot.
 	 */
-	home = slot->home_cpu;
+	home = READ_ONCE(slot->home_cpu);
 	if (home < 0 || (u32)home >= nr_cpu_ids ||
 	    !bpf_cpumask_test_cpu(home, p->cpus_ptr))
 		return false;
 
-	slot->active_until = now + pin_grace_ns;
+	WRITE_ONCE(slot->active_until, now + pin_grace_ns);
 	__sync_fetch_and_add(&slot->nr_enq, 1);
 
 	if (!is_running && !__COMPAT_is_enq_cpu_selected(enq_flags) &&
@@ -729,12 +927,12 @@ __hidden __noinline bool pin_select_pinned(struct task_struct *p,
 	if (!slot)
 		return false;
 
-	home = slot->home_cpu;
+	home = READ_ONCE(slot->home_cpu);
 	if (home < 0 || (u32)home >= nr_cpu_ids ||
 	    !bpf_cpumask_test_cpu(home, p->cpus_ptr))
 		return false;
 
-	slot->active_until = now + pin_grace_ns;
+	WRITE_ONCE(slot->active_until, now + pin_grace_ns);
 
 	if (scx_bpf_test_and_clear_cpu_idle(home)) {
 		scx_bpf_dsq_insert(p, SCX_DSQ_LOCAL, task_slice(tctx), 0);
@@ -809,6 +1007,46 @@ __hidden __noinline s32 pin_next_unshielded(struct task_struct *p,
 }
 
 /*
+ * Release one slot whose owner has not refreshed it, and hand the CPUs
+ * it held back through @old_home and @old_sib. The pid and the stamp
+ * are read once unlocked as a cheap pre-test and again under the claim,
+ * so a refresh that landed in between keeps the slot: only the copy
+ * taken with seq odd is authoritative.
+ */
+static __noinline bool pin_release_one_stale(u32 key, u64 now, s32 *old_home,
+					     s32 *old_sib)
+{
+	struct pin_slot *slot;
+	bool released = false;
+	u32 pid;
+	u64 seen;
+
+	slot = pin_slot_get(&key);
+	if (!slot)
+		return false;
+
+	pid = READ_ONCE(slot->pid);
+	seen = READ_ONCE(slot->last_seen_ns);
+	if (!pid || (s64)(now - seen) <= (s64)BABY_PIN_STALE_NS)
+		return false;
+
+	if (!pin_slot_lock(slot))
+		return false;
+
+	pid = READ_ONCE(slot->pid);
+	seen = READ_ONCE(slot->last_seen_ns);
+	if (pid && (s64)(now - seen) > (s64)BABY_PIN_STALE_NS) {
+		*old_home = READ_ONCE(slot->home_cpu);
+		*old_sib = READ_ONCE(slot->sib_cpu);
+		WRITE_ONCE(slot->pid, 0);
+		released = true;
+	}
+
+	pin_slot_unlock(slot);
+	return released;
+}
+
+/*
  * Release a slot whose owner has not refreshed it for the stale window.
  * Nothing else does: a slot is given back by its own owner at a window
  * roll, and taken over only by a task that reaches the promotion bar.
@@ -821,32 +1059,24 @@ __hidden __noinline s32 pin_next_unshielded(struct task_struct *p,
  */
 __hidden __noinline bool pin_release_stale(u64 now)
 {
-	struct pin_slot *slot;
+	s32 old_home0 = -1, old_sib0 = -1, old_home1 = -1, old_sib1 = -1;
 	bool released = false;
-	u32 key = 0, pid;
 
-	slot = pin_slot_get(&key);
-	if (slot) {
-		pid = READ_ONCE(slot->pid);
-		if (pid && (s64)(now - READ_ONCE(slot->last_seen_ns)) >
-		    (s64)BABY_PIN_STALE_NS &&
-		    __sync_val_compare_and_swap(&slot->pid, pid, 0) == pid)
-			released = true;
-	}
+	released |= pin_release_one_stale(0, now, &old_home0, &old_sib0);
+	released |= pin_release_one_stale(1, now, &old_home1, &old_sib1);
 
-	key = 1;
-	slot = pin_slot_get(&key);
-	if (slot) {
-		pid = READ_ONCE(slot->pid);
-		if (pid && (s64)(now - READ_ONCE(slot->last_seen_ns)) >
-		    (s64)BABY_PIN_STALE_NS &&
-		    __sync_val_compare_and_swap(&slot->pid, pid, 0) == pid)
-			released = true;
-	}
+	if (!released)
+		return false;
 
-	if (released)
-		pin_mask_rebuild();
-	return released;
+	/*
+	 * Rebuild first, then wake: the CPU has to be woken with the
+	 * record already naming it as free, or its dispatch reads the old
+	 * shield and declines the seat it just gave up.
+	 */
+	pin_mask_rebuild();
+	pin_kick_if_valid(old_home0, old_sib0);
+	pin_kick_if_valid(old_home1, old_sib1);
+	return true;
 }
 
 /*

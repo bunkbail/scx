@@ -94,19 +94,25 @@ private(BABY) struct bpf_cpumask __kptr *non_lp_cpumask;
  * --no-game-pin or a run that does not select the plain virtual-time
  * queue; the mechanism is described in baby.bpf.h).
  *
- * pin_slots holds the two claims. Its pid word is the claim word: 0 is
- * free, a nonzero pid is the owner, and a takeover is an atomic CAS
- * from the pid the reader saw. Nothing else is ever compare-exchanged,
- * and every other field has its owner as its only writer, so no
- * bpf_spin_lock is needed: a reader that matched the pid tolerates one
- * field still carrying the previous owner's value.
+ * pin_slots holds the two claims. Its seq word is a seqlock: a writer
+ * takes it before its first store and gives it back after its last,
+ * and a snapshot reader copies the fields between two equal even reads
+ * of it. The pid word is the claim word: 0 is free and a nonzero pid
+ * is the owner, and a takeover takes the seq lock with a CAS from the
+ * seq its snapshot read, so an owner refresh that lands in between
+ * makes the takeover fail instead of evicting a live owner.
  *
  * pin_shield_cpu[] is the hot-path copy of the slots' homes and
  * siblings, because the dispatch, wake and enqueue paths ask about one
  * CPU and a byte test beats a map lookup. It and the mask are rebuilt
  * only when a slot changes (claim, takeover, release), never on the
- * hot path. machine_busy_q10 is the sampled busy share of the machine
- * that gates the second slot.
+ * hot path. pin_rebuild_lock makes one caller the builder and the
+ * others raise pin_rebuild_dirty; the holder clears that flag before
+ * its one pass, so a change raised afterwards stays dirty and the 1 Hz
+ * rescue timer's rebuild publishes it. That rescue pass is also what
+ * heals a record lost to two racing claims.
+ * machine_busy_q10 is the sampled busy share of the machine that gates
+ * the second slot.
  */
 struct {
 	__uint(type, BPF_MAP_TYPE_ARRAY);
@@ -117,6 +123,8 @@ struct {
 
 u8 pin_shield_cpu[BABY_MAX_CPUS];
 u32 pin_shield_n;
+u32 pin_rebuild_lock;
+u32 pin_rebuild_dirty;
 volatile u32 machine_busy_q10;
 
 /*
@@ -231,7 +239,8 @@ __hidden u64 vtime_encode(const struct task_struct *p, struct task_ctx *tctx,
 	if (lag_scale > BABY_VTIME_WAKE_FREQ_MAX)
 		lag_scale = BABY_VTIME_WAKE_FREQ_MAX;
 
-	vtime_now = node_vtime_now[(u32)node & (BABY_NODE_CLOCK_NR - 1)];
+	vtime_now = READ_ONCE(
+		node_vtime_now[(u32)node & (BABY_NODE_CLOCK_NR - 1)]);
 
 	/*
 	 * First sight of this task: start it at the node clock, as cosmos
@@ -280,7 +289,7 @@ enqueue_wake_preempt(struct task_struct *p, struct task_ctx *tctx, s32 prev_cpu,
 	    !scx_bpf_dsq_nr_queued(SCX_DSQ_LOCAL_ON | prev_cpu) &&
 	    (plain_wake || is_interactive(tctx) || is_foreground(tctx))) {
 		u32 pidx = (u32)prev_cpu & (BABY_MAX_CPUS - 1);
-		u64 ran_at = cpu_state[pidx].running_at;
+		u64 ran_at = READ_ONCE(cpu_state[pidx].running_at);
 		struct task_struct *curr =
 			__COMPAT_scx_bpf_cpu_curr(prev_cpu);
 
@@ -559,11 +568,27 @@ void BPF_STRUCT_OPS(baby_enqueue, struct task_struct *p, u64 enq_flags)
 	 * shield must still wake it: an idle CPU that is never kicked
 	 * never calls dispatch(), so it never looks at the seat the
 	 * arrival was parked in, and the task waits for the watchdog.
+	 *
+	 * When the previous CPU is shielded, the kick goes to the nearest
+	 * unshielded CPU the task may run on, provided it is on the same
+	 * node: the node queue the arrival just joined is served per
+	 * node, and a CPU on another node cannot pull it. Anything else
+	 * keeps the previous CPU, the pin's own paths included.
 	 */
-	if (!is_running && !__COMPAT_is_enq_cpu_selected(enq_flags) &&
-	    !(plain && game_pin && READ_ONCE(pin_shield_n) &&
-	      !pin_wholly_shielded(p) && is_cpu_shielded(prev_cpu, now)))
-		scx_bpf_kick_cpu(prev_cpu, SCX_KICK_IDLE);
+	if (!is_running && !__COMPAT_is_enq_cpu_selected(enq_flags)) {
+		s32 kcpu = prev_cpu;
+
+		if (plain && game_pin && READ_ONCE(pin_shield_n) &&
+		    is_cpu_shielded(prev_cpu, now) &&
+		    !pin_wholly_shielded(p)) {
+			kcpu = pin_next_unshielded(p, prev_cpu, now);
+			if (kcpu < 0 ||
+			    (nr_node_ids > 1 &&
+			     __COMPAT_scx_bpf_cpu_node(kcpu) != node))
+				kcpu = prev_cpu;
+		}
+		scx_bpf_kick_cpu(kcpu, SCX_KICK_IDLE);
+	}
 }
 
 /*
@@ -814,9 +839,22 @@ void BPF_STRUCT_OPS(baby_running, struct task_struct *p)
 	if (plain_vtime) {
 		s32 node = __COMPAT_scx_bpf_cpu_node(scx_bpf_task_cpu(p));
 		u32 nidx = (u32)node & (BABY_NODE_CLOCK_NR - 1);
+		u64 nvt = READ_ONCE(node_vtime_now[nidx]);
+		u64 nvt2;
 
-		if (tctx->vtime > node_vtime_now[nidx])
-			node_vtime_now[nidx] = tctx->vtime;
+		/*
+		 * Raise the node clock with a two-step CAS max rather than a
+		 * plain store: another CPU on the same node may publish a
+		 * higher clock between the read and the write, and an
+		 * unguarded store would move the clock backwards.
+		 */
+		if (tctx->vtime > nvt)
+			__sync_bool_compare_and_swap(&node_vtime_now[nidx],
+						     nvt, tctx->vtime);
+		nvt2 = READ_ONCE(node_vtime_now[nidx]);
+		if (tctx->vtime > nvt2)
+			__sync_bool_compare_and_swap(&node_vtime_now[nidx],
+						     nvt2, tctx->vtime);
 	}
 }
 
@@ -833,7 +871,6 @@ bool BPF_STRUCT_OPS(baby_yield, struct task_struct *p)
 {
 	struct task_ctx *tctx = try_lookup_task_ctx(p);
 	s32 cpu, node;
-	bool work;
 
 	if (!tctx)
 		return false;
@@ -841,31 +878,25 @@ bool BPF_STRUCT_OPS(baby_yield, struct task_struct *p)
 	cpu = scx_bpf_task_cpu(p);
 	node = __COMPAT_scx_bpf_cpu_node(cpu);
 
-	if (plain && game_pin && READ_ONCE(pin_shield_n)) {
-		bool seat;
+	if (plain && game_pin && READ_ONCE(pin_shield_n) &&
+	    pin_owns_cpu(cpu, p))
+		return false;
 
-		if (pin_owns_cpu(cpu, p))
-			return false;
+	{
 		/*
 		 * A shielded CPU withholds the node queues, so only a
 		 * seat it drains itself can serve the rotation.
 		 */
-		seat = dsq_peek_allowed(cpu2dsq(cpu), cpu) ||
-		       dsq_peek_allowed(fl_cpu2dsq(cpu), cpu);
-		if (is_cpu_shielded(cpu, bpf_ktime_get_ns()))
-			work = seat;
-		else
-			work = seat || dsq_peek_allowed(node, cpu) ||
-			       dsq_peek_allowed(fl_node2dsq(node), cpu);
-	} else {
-		work = dsq_peek_allowed(cpu2dsq(cpu), cpu) ||
-		       dsq_peek_allowed(fl_cpu2dsq(cpu), cpu) ||
-		       dsq_peek_allowed(node, cpu) ||
-		       dsq_peek_allowed(fl_node2dsq(node), cpu);
-	}
+		bool seat = dsq_peek_allowed(cpu2dsq(cpu), cpu) ||
+			    dsq_peek_allowed(fl_cpu2dsq(cpu), cpu);
 
-	if (!work)
-		return false;
+		if (!seat &&
+		    ((plain && game_pin && READ_ONCE(pin_shield_n) &&
+		      is_cpu_shielded(cpu, bpf_ktime_get_ns())) ||
+		     (!dsq_peek_allowed(node, cpu) &&
+		      !dsq_peek_allowed(fl_node2dsq(node), cpu))))
+			return false;
+	}
 
 	tctx->yield_pending = true;
 	scx_bpf_task_set_slice(p, 0);
@@ -959,15 +990,15 @@ static int rescue_timerfn(void *map, int *key, struct bpf_timer *timer)
 		cpuperf_refresh(now, false);
 
 	if (game_pin) {
-		pin_release_stale(now);
 		/*
 		 * Self-heal a lost rebuild: two racing claims can publish
 		 * their snapshots out of order, which leaves the shield
 		 * record behind the slots until the next slot change. One
-		 * rebuild per rescue tick bounds that window, and it is
-		 * also what puts the record back after a stale release.
+		 * rebuild per rescue tick bounds that window, and a
+		 * release has already rebuilt inside pin_release_stale.
 		 */
-		if (pin_slot_live() || READ_ONCE(pin_shield_n))
+		if (!pin_release_stale(now) &&
+		    (pin_slot_live() || READ_ONCE(pin_shield_n)))
 			pin_mask_rebuild();
 	}
 
@@ -977,12 +1008,18 @@ static int rescue_timerfn(void *map, int *key, struct bpf_timer *timer)
 
 			if (rescue_one_dsq(cpu2dsq(cpu),
 					   READ_ONCE(seat_service_at[0][idx]),
-					   now))
-				seat_used[0][idx] = 0;
+					   now)) {
+				WRITE_ONCE(seat_used[0][idx], 0);
+				if (scx_bpf_dsq_nr_queued(cpu2dsq(cpu)))
+					WRITE_ONCE(seat_used[0][idx], 1);
+			}
 			if (rescue_one_dsq(fl_cpu2dsq(cpu),
 					   READ_ONCE(seat_service_at[1][idx]),
-					   now))
-				seat_used[1][idx] = 0;
+					   now)) {
+				WRITE_ONCE(seat_used[1][idx], 0);
+				if (scx_bpf_dsq_nr_queued(fl_cpu2dsq(cpu)))
+					WRITE_ONCE(seat_used[1][idx], 1);
+			}
 		}
 		/*
 		 * The node queues exist only outside plain mode. A plain

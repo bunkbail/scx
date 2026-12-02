@@ -64,8 +64,8 @@ extern const volatile u32 pin_max;
  *
  * Duty is an EWMA over the burst tracker's 200ms window, in q10 of one
  * core, so a thread that holds most of a core across windows qualifies
- * while a bursty helper does not. A slot is claimed by an atomic CAS
- * on its pid word, refreshed by its owner on every window roll, and
+ * while a bursty helper does not. A slot is claimed by a CAS on its
+ * seq lock, refreshed by its owner on every window roll, and
  * released when the owner's duty falls under the release bar. The two
  * slots each hold one SMT pair: slot 0 is open to the busiest thread, slot
  * 1 is held for a second thread of the same process once the first has
@@ -80,12 +80,18 @@ extern const volatile u32 pin_max;
  * be taken over, so a process that stops using the pin does not hold
  * the core forever.
  *
- * A slot's pid word is its claim word: 0 is free, a nonzero pid is the
- * owner. Every other field is written only by the owner, so a reader
- * that matched the pid may see one field still holding the previous
- * owner's value for the few instructions the new owner takes to fill
- * the slot. Such a snapshot costs one misplacement, never an unsafe
- * CPU id or a stranded task.
+ * The slot is guarded by a seqlock on seq: even is idle, odd means a
+ * writer holds the slot. A writer takes it before its first store and
+ * releases it after its last, and a reader copies the fields between
+ * two even reads of seq, accepting the copy only when seq did not
+ * change. A failed copy is a miss, never a torn read, and a snapshot
+ * reader sees one owner's fields, coherently. The hot paths that read
+ * pid and home_cpu unlocked can pair two owners at worst, which the
+ * bounds and affinity checks turn into one transient misplacement, not
+ * a wrong claim. The pid word stays the claim word: 0 is free and a
+ * nonzero pid is the owner. A takeover takes the seq lock with a CAS
+ * from exactly the seq its snapshot read, so an owner refresh that
+ * lands in between makes the takeover fail rather than evict it.
  */
 struct pin_slot {
 	u32 pid;
@@ -95,7 +101,7 @@ struct pin_slot {
 	u32 duty_q10;
 	u32 busy_q10;
 	u32 core_id;
-	u32 pad_;
+	u32 seq;
 	u64 last_seen_ns;
 	u64 active_until;
 	u64 nr_enq;
@@ -110,6 +116,16 @@ struct pin_slot {
 extern u8 pin_shield_cpu[BABY_MAX_CPUS];
 extern u32 pin_shield_n;
 extern volatile u32 machine_busy_q10;
+
+/*
+ * The rebuild serialisation. pin_rebuild_lock makes one caller the
+ * builder; the others raise pin_rebuild_dirty and return, so a change
+ * raised after the holder's clear stays dirty and the rescue tick's
+ * rebuild publishes it. Both live in main.bpf.c next to the record
+ * they publish.
+ */
+extern u32 pin_rebuild_lock;
+extern u32 pin_rebuild_dirty;
 
 /*
  * pin.bpf.c: the game pin's accounting, placement and dispatch hooks.

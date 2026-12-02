@@ -170,8 +170,10 @@ __hidden void class_on_runnable(struct task_ctx *tctx, u64 enq_flags, u64 now)
 	 * wakes; counting a fork as one was what made the first post-fork
 	 * interval - a few microseconds - read as a saturated rate.
 	 */
-	if (!(enq_flags & SCX_ENQ_WAKEUP))
+	if (!(enq_flags & SCX_ENQ_WAKEUP)) {
+		tctx->wake_gate_miss = BABY_WG_NON_WAKE;
 		return;
+	}
 
 	if (!plain)
 		tctx->wakeless_ns = 0;

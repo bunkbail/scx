@@ -26,7 +26,7 @@ static __always_inline s64 fl_budget_avail(u32 idx, u64 now)
 	u32 i = idx & (BABY_MAX_CPUS - 1);
 	u64 at = READ_ONCE(cpu_state[i].fl_budget_at);
 	u64 elapsed = now > at ? now - at : 0;
-	s64 avail = cpu_state[i].fl_budget_ns;
+	s64 avail = READ_ONCE(cpu_state[i].fl_budget_ns);
 
 	if (elapsed > 100 * NSEC_PER_MSEC)
 		elapsed = 100 * NSEC_PER_MSEC;
