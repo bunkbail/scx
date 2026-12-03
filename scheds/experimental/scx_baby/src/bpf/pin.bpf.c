@@ -265,19 +265,29 @@ out_unlock:
 
 /*
  * Whether @cpu is a legal home for @p: allowed by its affinity, on the
- * big set while a tier split uses one, and on a different physical
- * core than @other_home (the first slot's home) when there is one.
- * The topology cores are stored offset by one, so an unfilled entry
- * compares unequal to nothing: two unfilled entries are both zero and
- * fail the distinctness test, which is the conservative answer.
+ * big set while a tier split uses one, on a present CPU, and on a
+ * different physical core than @other_home (the first slot's home)
+ * when there is one. The topology cores are stored offset by one, so
+ * an unfilled entry compares unequal to nothing: two unfilled entries
+ * are both zero and fail the distinctness test, which is the
+ * conservative answer, and a zero core is what marks an absent CPU.
+ *
+ * @same_llc additionally confines the search to @other_home's LLC on a
+ * package that has more than one, so the pair keeps its traffic inside
+ * one last level rather than crossing between LLCs. A CPU with an
+ * unfilled LLC entry fails the test.
  */
 static __noinline bool pin_cpu_usable(const struct task_struct *p, s32 cpu,
-				      s32 other_home)
+				      s32 other_home, bool same_llc)
 {
 	struct bpf_cpumask *big = big_cpumask;
-	u32 core, other;
+	u32 ci, core, other;
 
 	if (cpu < 0 || (u32)cpu >= nr_cpu_ids)
+		return false;
+	ci = (u32)cpu & (BABY_MAX_CPUS - 1);
+	core = topo_core[ci];
+	if (!core)
 		return false;
 	if (!bpf_cpumask_test_cpu(cpu, p->cpus_ptr))
 		return false;
@@ -285,9 +295,13 @@ static __noinline bool pin_cpu_usable(const struct task_struct *p, s32 cpu,
 	    !bpf_cpumask_test_cpu(cpu, cast_mask(big)))
 		return false;
 	if (other_home >= 0) {
-		core = topo_core[(u32)cpu & (BABY_MAX_CPUS - 1)];
 		other = topo_core[(u32)other_home & (BABY_MAX_CPUS - 1)];
 		if (core == other)
+			return false;
+		if (nr_llc_ids > 1 && same_llc &&
+		    (!topo_llc[ci] ||
+		     topo_llc[ci] !=
+			     topo_llc[(u32)other_home & (BABY_MAX_CPUS - 1)]))
 			return false;
 	}
 	return true;
@@ -297,17 +311,34 @@ static __noinline bool pin_cpu_usable(const struct task_struct *p, s32 cpu,
  * The home CPU of a fresh claim: the one the task is running on when
  * it qualifies, otherwise the first that does. -1 when none does, and
  * the claim is then not made.
+ *
+ * A package with more than one LLC runs the confined pass first, so a
+ * second seat takes a free core in the first seat's LLC when one exists.
+ * Only when nothing qualifies there does the wider pass run, which is
+ * the pre-existing search and the only one a single-LLC machine takes.
  */
 static __noinline s32 pin_home_pick(const struct task_struct *p,
 				    s32 other_home)
 {
-	s32 cpu = scx_bpf_task_cpu(p);
+	s32 cpu;
 
-	if (pin_cpu_usable(p, cpu, other_home))
+	if (nr_llc_ids > 1 && other_home >= 0) {
+		cpu = scx_bpf_task_cpu(p);
+		if (pin_cpu_usable(p, cpu, other_home, true))
+			return cpu;
+
+		bpf_for(cpu, 0, nr_cpu_ids) {
+			if (pin_cpu_usable(p, cpu, other_home, true))
+				return cpu;
+		}
+	}
+
+	cpu = scx_bpf_task_cpu(p);
+	if (pin_cpu_usable(p, cpu, other_home, false))
 		return cpu;
 
 	bpf_for(cpu, 0, nr_cpu_ids) {
-		if (pin_cpu_usable(p, cpu, other_home))
+		if (pin_cpu_usable(p, cpu, other_home, false))
 			return cpu;
 	}
 	return -1;
