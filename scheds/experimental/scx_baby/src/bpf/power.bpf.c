@@ -15,7 +15,51 @@
  * reads.
  */
 #include "baby.bpf.h"
-#include <scx/percpu.bpf.h>
+
+/*
+ * The two kernel symbols this module probes, declared here instead of
+ * including scx/percpu.bpf.h. That header defines eight per-CPU helper
+ * functions without `static`, so including it emits eight unreachable
+ * GLOBAL DEFAULT subprograms into the object; this TU uses none of
+ * them and only needs these two ksyms and the two accessors below.
+ * The declarations are the header's own (percpu.bpf.h:27-28).
+ */
+extern struct cpufreq_policy* cpufreq_cpu_data __ksym __weak;
+extern struct update_util_data* cpufreq_update_util_data __ksym __weak;
+
+/*
+ * The pointer stored in the per-CPU variable, one level of indirection
+ * below the variable's own address. The weak check keeps a kernel
+ * without the ksym from reading through a null relocation; the
+ * callers gate on bpf_ksym_exists() as well.
+ */
+static __always_inline struct cpufreq_policy* cpu_cpufreq_policy(s32 cpu)
+{
+	struct cpufreq_policy** ptr_to_per_cpu_var;
+
+	if (!&cpufreq_cpu_data)
+		return NULL;
+
+	ptr_to_per_cpu_var = bpf_per_cpu_ptr(&cpufreq_cpu_data, cpu);
+
+	if (!ptr_to_per_cpu_var)
+		return NULL;
+	return *ptr_to_per_cpu_var;
+}
+
+static __always_inline struct update_util_data* cpu_cpufreq_update_util(s32 cpu)
+{
+	struct update_util_data** ptr_to_per_cpu_var;
+
+	if (!&cpufreq_update_util_data)
+		return NULL;
+
+	ptr_to_per_cpu_var = bpf_per_cpu_ptr(&cpufreq_update_util_data, cpu);
+
+	if (!ptr_to_per_cpu_var)
+		return NULL;
+	return *ptr_to_per_cpu_var;
+}
 
 /*
  * The CPU frequency performance level, declared in baby.bpf.h and

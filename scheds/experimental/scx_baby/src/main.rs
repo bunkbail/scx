@@ -56,6 +56,26 @@ use tiers::CoreClasses;
 
 const SCHEDULER_NAME: &str = "scx_baby";
 
+/// Highest id a sysfs cpulist/cpumap string names, from either the CPU
+/// or the NUMA node class. The kernel writes one decimal id or a
+/// first-last range per comma-separated span, so the end of each span is
+/// its highest id.
+fn cpulist_span_end(text: &str) -> Result<Option<usize>> {
+    let mut max: Option<usize> = None;
+    for part in text.trim().split(',') {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        let end = part.rsplit('-').next().unwrap().trim();
+        let end: usize = end
+            .parse()
+            .with_context(|| format!("parsing id range {part:?}"))?;
+        max = Some(max.map_or(end, |m| m.max(end)));
+    }
+    Ok(max)
+}
+
 /// Highest possible NUMA node id plus one, from sysfs. The topology's
 /// node map only holds nodes with online CPUs, while the BPF side
 /// creates a DSQ for every possible node id.
@@ -72,19 +92,29 @@ fn possible_node_ids() -> Result<usize> {
             return Err(err).context("reading /sys/devices/system/node/possible");
         }
     };
-    let mut max: Option<usize> = None;
-    for part in text.trim().split(',') {
-        let part = part.trim();
-        if part.is_empty() {
-            continue;
+    cpulist_span_end(&text)?
+        .map(|m| m + 1)
+        .context("empty possible NUMA node list")
+}
+
+/// Highest possible CPU id plus one, from sysfs.
+///
+/// scx_utils' NR_CPU_IDS is the count its topology walk ended on, and a
+/// machine with an offline tail or a stranded high id can publish fewer
+/// CPUs than the kernel's id space holds. The BPF side bounds its CPU
+/// loops by the rodata count, so both inputs are candidates and the
+/// larger one wins. A kernel without the file falls back to NR_CPU_IDS.
+fn possible_cpu_ids() -> Result<usize> {
+    let text = match std::fs::read_to_string("/sys/devices/system/cpu/possible") {
+        Ok(text) => text,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(*NR_CPU_IDS),
+        Err(err) => {
+            return Err(err).context("reading /sys/devices/system/cpu/possible");
         }
-        let end = part.rsplit('-').next().unwrap().trim();
-        let end: usize = end
-            .parse()
-            .with_context(|| format!("parsing NUMA node range {part:?}"))?;
-        max = Some(max.map_or(end, |m| m.max(end)));
-    }
-    max.map(|m| m + 1).context("empty possible NUMA node list")
+    };
+    cpulist_span_end(&text)?
+        .map(|m| m + 1)
+        .context("empty possible CPU list")
 }
 
 /// The original prio_factor[40] table, in nanoseconds at the original
@@ -565,6 +595,12 @@ impl<'a> Scheduler<'a> {
         // memory-only nodes the topology does not list, so the bound is
         // the kernel's possible-node range, not the online node count.
         let nr_node_ids = possible_node_ids().context("failed to read possible NUMA nodes")?;
+        // The CPU id space the BPF side bounds its loops by: the wider
+        // of what the topology walk counted and what sysfs says the
+        // kernel can ever bring online. An offline tail makes the two
+        // disagree, and the id-indexed tables are sized by the wider.
+        let nr_cpu_ids =
+            (*NR_CPU_IDS).max(possible_cpu_ids().context("failed to read possible CPUs")?);
         // Distinct LLCs, from the same cache dump that fills topo_llc.
         // The BPF side drops its node ring on a machine with one LLC,
         // where that ring can only re-read the LLC ring's CPUs.
@@ -581,10 +617,10 @@ impl<'a> Scheduler<'a> {
             consts_BABY_MAX_NODES
         );
         ensure!(
-            *NR_CPU_IDS <= consts_BABY_MAX_CPUS as usize,
+            nr_cpu_ids <= consts_BABY_MAX_CPUS as usize,
             "scx_baby supports at most {} CPU IDs, this host has {}",
             consts_BABY_MAX_CPUS,
-            *NR_CPU_IDS
+            nr_cpu_ids
         );
 
         // The tier split is pure over its sysfs inputs, so classify it
@@ -632,7 +668,7 @@ impl<'a> Scheduler<'a> {
 
         // Topology counts are rodata: the verifier folds every bound
         // check and prunes the hybrid arms when a tier is empty.
-        rodata.nr_cpu_ids = *NR_CPU_IDS as u64;
+        rodata.nr_cpu_ids = nr_cpu_ids as u64;
         rodata.nr_node_ids = nr_node_ids as u64;
         rodata.nr_llc_ids = nr_llc_ids as u64;
         rodata.nr_big_cpus = classes.big.len() as u64;
@@ -809,10 +845,10 @@ impl<'a> Scheduler<'a> {
         let maxima = {
             let bss_data = self.skel.maps.bss_data.as_mut().unwrap();
             WaitMaxima {
-                cls: Self::take_max(&mut bss_data.nr_wait_cls_max),
-                typ: Self::take_max(&mut bss_data.nr_wait_type_max),
-                lcri: Self::take_max(&mut bss_data.nr_wait_lcri_max),
-                wg: Self::take_max(&mut bss_data.nr_wait_wg_max),
+                cls: Self::take_max(std::ptr::addr_of_mut!(bss_data.nr_wait_cls_max)),
+                typ: Self::take_max(std::ptr::addr_of_mut!(bss_data.nr_wait_type_max)),
+                lcri: Self::take_max(std::ptr::addr_of_mut!(bss_data.nr_wait_lcri_max)),
+                wg: Self::take_max(std::ptr::addr_of_mut!(bss_data.nr_wait_wg_max)),
             }
         };
 
@@ -821,8 +857,13 @@ impl<'a> Scheduler<'a> {
 
     /// Swap one fixed-width array of BPF maxima to zero and return what
     /// it held.
-    fn take_max<const N: usize>(a: &mut [u64; N]) -> [u64; N] {
-        let base = a.as_mut_ptr();
+    ///
+    /// The array lives in the BPF map's `.bss`, which a charge on
+    /// another CPU still mutates, so the swap takes a raw pointer: a
+    /// `&mut [u64; N]` would assert exclusive access to memory the
+    /// atomic updates for the whole interval.
+    fn take_max<const N: usize>(a: *mut [u64; N]) -> [u64; N] {
+        let base = a.cast::<u64>();
 
         std::array::from_fn(|i| {
             // SAFETY: `base.add(i)` is in bounds of the map value's
@@ -1087,6 +1128,35 @@ fn main() -> Result<()> {
 mod tests {
     use super::*;
     use std::io::Write as _;
+
+    #[test]
+    fn cpulist_span_end_reads_ranges_and_singletons() {
+        // The kernel's two cpulist forms: a span, and a comma list of
+        // singletons and spans. The highest span end is the bound.
+        assert_eq!(cpulist_span_end("0-31\n").unwrap(), Some(31));
+        assert_eq!(cpulist_span_end("0,2,4-7\n").unwrap(), Some(7));
+        assert_eq!(cpulist_span_end("3\n").unwrap(), Some(3));
+        assert_eq!(cpulist_span_end("\n").unwrap(), None);
+        assert!(cpulist_span_end("0-31x\n").is_err());
+    }
+
+    #[test]
+    fn possible_cpu_ids_takes_the_wider_bound() {
+        // A machine whose topology walk counted 12 CPUs but whose id
+        // space runs to 31: the BPF side covers every possible id, so
+        // the wider bound wins.
+        let span = cpulist_span_end("0-31\n").unwrap().unwrap() + 1;
+        assert_eq!(12usize.max(span), 32);
+
+        // The sparse form the offline-tail machines publish.
+        let span = cpulist_span_end("0,2,4-7\n").unwrap().unwrap() + 1;
+        assert_eq!(span, 8);
+        assert_eq!(6usize.max(span), 8);
+
+        // And the live path: the sysfs read (or its NotFound fallback)
+        // can only widen the parent's bound, never shrink it.
+        assert!(possible_cpu_ids().unwrap() >= *NR_CPU_IDS);
+    }
 
     #[test]
     fn deadline_us_outside_the_range_is_rejected() {
@@ -1586,6 +1656,37 @@ mod tests {
     const HOMO12_CORE: [u32; 12] = [1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6];
     const HOMO12_SIB: [u32; 12] = [2, 1, 4, 3, 6, 5, 8, 7, 10, 9, 12, 11];
 
+    /*
+     * H12900: a 24-thread hybrid with SMT, sixteen P threads over eight
+     * cores and eight E cores without it. One LLC; each P core has a
+     * private L2 shared by its pair, the E cores sit in two clusters of
+     * four, and the sibling table pairs only the P threads.
+     */
+    const H12900_BIG: [usize; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+    const H12900_LITTLE: [usize; 8] = [16, 17, 18, 19, 20, 21, 22, 23];
+    const H12900_LLC: [u32; 24] = [1; 24];
+    const H12900_L2: [u32; 24] = [
+        1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 9, 9, 10, 10, 10, 10,
+    ];
+    const H12900_CORE: [u32; 24] = [
+        1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 10, 11, 12, 13, 14, 15, 16,
+    ];
+    const H12900_SIB: [u32; 24] = [
+        2, 1, 4, 3, 6, 5, 8, 7, 10, 9, 12, 11, 14, 13, 16, 15, 0, 0, 0, 0, 0, 0, 0, 0,
+    ];
+
+    /*
+     * Nosmt5600: the 6C/12T part booted with SMT off, so ids 6..11 are
+     * offline while the width stays 12. The id-indexed tables leave the
+     * offline half at their unfilled zero instead of shifting the live
+     * CPUs down, which is the shape a hotplug tail produces.
+     */
+    const NOSMT5600_BIG: [usize; 6] = [0, 1, 2, 3, 4, 5];
+    const NOSMT5600_LLC: [u32; 12] = [1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0];
+    const NOSMT5600_L2: [u32; 12] = [1, 2, 3, 4, 5, 6, 0, 0, 0, 0, 0, 0];
+    const NOSMT5600_CORE: [u32; 12] = [1, 2, 3, 4, 5, 6, 0, 0, 0, 0, 0, 0];
+    const NOSMT5600_SIB: [u32; 12] = [0; 12];
+
     // Load only, never attach: the synthetic shapes drive no live
     // scheduler. The topology counts are rodata, so the BPF loops and
     // bounds checks are verified against the synthetic width too, and
@@ -1831,6 +1932,32 @@ mod tests {
                     core: &H225_CORE,
                     sibling: &H225_SIB,
                     nr_llc_ids: 2,
+                },
+            ),
+            (
+                "H12900",
+                RealTopo {
+                    big: &H12900_BIG,
+                    little: &H12900_LITTLE,
+                    lp: &[],
+                    llc: &H12900_LLC,
+                    l2: &H12900_L2,
+                    core: &H12900_CORE,
+                    sibling: &H12900_SIB,
+                    nr_llc_ids: 1,
+                },
+            ),
+            (
+                "Nosmt5600",
+                RealTopo {
+                    big: &NOSMT5600_BIG,
+                    little: &[],
+                    lp: &[],
+                    llc: &NOSMT5600_LLC,
+                    l2: &NOSMT5600_L2,
+                    core: &NOSMT5600_CORE,
+                    sibling: &NOSMT5600_SIB,
+                    nr_llc_ids: 1,
                 },
             ),
         ];

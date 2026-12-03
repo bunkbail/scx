@@ -543,4 +543,61 @@ mod tests {
         assert!(classes.little.is_empty());
         assert_eq!(classes.lp, vec![4]);
     }
+
+    #[test]
+    fn hybrid_smt_keeps_a_pair_in_one_tier() {
+        // A 12900K shape: eight P cores with SMT (sixteen threads at the
+        // top capacity) and eight E cores below them. Threads of one
+        // core share its capacity, so no split may separate a pair.
+        let mut caps = vec![Some(1024u32); 16];
+        caps.extend(vec![Some(790); 8]);
+        let (ids, capacity, is_big, max_freq) = fixture(caps, vec![], vec![]);
+        let (classes, source) = classify(&ids, &capacity, &is_big, &max_freq);
+        assert_eq!(source, TierSource::Capacity);
+        assert_eq!(classes.big, (0..16).collect::<Vec<usize>>());
+        assert_eq!(classes.little, (16..24).collect::<Vec<usize>>());
+        assert!(classes.lp.is_empty());
+    }
+
+    #[test]
+    fn sparse_offline_ids_keep_their_own_ids() {
+        // A nosmt or hotplugged machine presents a sparse id list. The
+        // sets must carry the real ids, never a dense 0..n rewrite, or
+        // the core-class test_run below writes the wrong masks.
+        let ids = vec![0usize, 2, 4, 6, 8, 10];
+        let caps = [
+            Some(1024u32),
+            Some(1024),
+            Some(790),
+            Some(790),
+            Some(256),
+            Some(256),
+        ];
+        let capacity = |id: usize| caps[id / 2];
+        let is_big = |_: usize| -> Option<bool> { None };
+        let max_freq = |_: usize| -> Option<u32> { None };
+        let (classes, source) = classify(&ids, &capacity, &is_big, &max_freq);
+        assert_eq!(source, TierSource::Capacity);
+        assert_eq!(classes.big, vec![0, 2]);
+        assert_eq!(classes.little, vec![4, 6]);
+        assert_eq!(classes.lp, vec![8, 10]);
+    }
+
+    #[test]
+    fn x3d_cache_clock_spread_is_not_a_tier_split() {
+        // A 7950X3D presents two CCDs of identical cores: the 3D-cache
+        // CCD caps at 5.25GHz beside a 5.70GHz sibling, 92 percent,
+        // above the 85 percent bar. Even when the topology claims a
+        // split, the clocks refute it and the machine runs one tier.
+        let n = 16;
+        let mut bigs = vec![Some(true); 8];
+        bigs.extend(vec![Some(false); 8]);
+        let mut freqs = vec![Some(5_250_000u32); 8];
+        freqs.extend(vec![Some(5_700_000); 8]);
+        let (ids, capacity, is_big, max_freq) = fixture(vec![None; n], bigs, freqs);
+        let (classes, source) = classify(&ids, &capacity, &is_big, &max_freq);
+        assert_eq!(source, TierSource::NoSplit);
+        assert_eq!(classes.big, (0..n).collect::<Vec<usize>>());
+        assert!(classes.little.is_empty() && classes.lp.is_empty());
+    }
 }
