@@ -125,6 +125,62 @@ static __always_inline void fast_node_after_move(u32 nidx, u64 now)
 }
 
 /*
+ * Take one task off another NUMA node's shared queue when this CPU is
+ * about to idle.
+ *
+ * The seat walk is bounded by its reach rings and by the seats, so a
+ * node whose queue holds a backlog while this node's queues are empty
+ * leaves the CPU idle. A node queue is the only queue a CPU on another
+ * node can pull without a seat hint, so the scan is a bounded walk over
+ * the node ids, in the enqueue's lane order: the fast lane first, the
+ * bulk queue second.
+ *
+ * Depth gates the pull, not arrival. A queue holding one task is one
+ * its own node is about to serve, and taking that task pays a
+ * cross-node migration for a queue that never had to wait. Two or more
+ * waiting is a queue that is behind, which is what this idle slot is
+ * for.
+ *
+ * Plain mode inserts its node queue without a tag, so node_pending
+ * stays at zero there and the bulk arm must not consult it: `plain ||`
+ * keeps the count from hiding a queue plain mode does fill.
+ *
+ * The depth probe returns an s32 and reports an absent queue as a
+ * negative errno. @backlog is a u64, so the negative is tested before
+ * it is widened: otherwise an absent queue would read as a deep one and
+ * the pull behind it would be aimed at a queue that does not exist.
+ */
+static __noinline bool pull_remote_node(s32 node, u64 now)
+{
+	s32 n;
+
+	bpf_for(n, 0, nr_node_ids) {
+		u32 nidx = (u32)n & (BABY_NODE_CLOCK_NR - 1);
+		s32 depth;
+
+		if (n == node)
+			continue;
+		if (!plain && READ_ONCE(node_pending[1][nidx]) &&
+		    (depth = scx_bpf_dsq_nr_queued(fl_node2dsq(n))) > 0 &&
+		    backlog_deep((u64)depth) &&
+		    scx_bpf_dsq_move_to_local(fl_node2dsq(n), 0)) {
+			fast_node_after_move(nidx, now);
+			return true;
+		}
+		if ((plain || READ_ONCE(node_pending[0][nidx])) &&
+		    (depth = scx_bpf_dsq_nr_queued((u64)n)) > 0 &&
+		    backlog_deep((u64)depth) &&
+		    scx_bpf_dsq_move_to_local((u64)n, 0)) {
+			if (!plain)
+				node_after_move(0, nidx, now);
+			return true;
+		}
+	}
+
+	return false;
+}
+
+/*
  * Dispatch the earliest-deadline task to the CPU.
  *
  * The lanes arbitrate per dispatch: the fast lane is served whenever it
@@ -263,7 +319,17 @@ void BPF_STRUCT_OPS(baby_dispatch, s32 cpu, struct task_struct *prev)
 			 * entry here would make the next event read the
 			 * run that follows as a sleep and drop the level
 			 * under a task that never stopped.
+			 *
+			 * The cross-node pull needs the same test: a CPU
+			 * whose prev is still queued never reaches the
+			 * idle tail, and one the pin shields is holding a
+			 * core for the pin rather than looking for work.
 			 */
+			if (nr_node_ids > 1 && (!prev || !is_queued(prev)) &&
+			    !(game_pin && READ_ONCE(pin_shield_n) &&
+			      is_cpu_shielded(cpu, now)) &&
+			    pull_remote_node(node, now))
+				return;
 			if (!prev || !is_queued(prev))
 				cpuperf_on_idle(cpu, now);
 			return;
@@ -707,6 +773,14 @@ void BPF_STRUCT_OPS(baby_dispatch, s32 cpu, struct task_struct *prev)
 			      seat_steal_scan(cpu, now, SEAT_REACH_ANY))))
 				return;
 		}
+		/*
+		 * The seat walk covers this node's seats only. A remote
+		 * node whose shared queues are behind is reachable from
+		 * no seat it visits, so the last look before the CPU
+		 * stops is the cross-node pull.
+		 */
+		if (nr_node_ids > 1 && pull_remote_node(node, now))
+			return;
 		/*
 		 * The CPU is going idle: drop its performance level. The
 		 * write happens once, when the level changes; see the
