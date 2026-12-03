@@ -55,7 +55,7 @@ __hidden bool balance_try_warm_seat(struct task_struct *p, struct task_ctx *tctx
 						      cpu2dsq(target));
 		u64 b_warm = 0, q_warm = 0, lat_running = 0;
 		u64 best_nr = BABY_MAX_CPUS, best_cmp = BABY_MAX_CPUS;
-		u64 i, n_running = 0;
+		u64 i, n_running = 0, n_present = 0;
 		u32 best_rank = BABY_DIST_NR, rank;
 		s32 best = target;
 		/*
@@ -71,6 +71,19 @@ __hidden bool balance_try_warm_seat(struct task_struct *p, struct task_ctx *tctx
 
 		bpf_for(i, 0, nr_cpu_ids) {
 			u32 ci = (u32)i & (BABY_MAX_CPUS - 1);
+			/*
+			 * The scan is bounded by the rodata CPU
+			 * limit, which a trimmed topology leaves
+			 * above the machine's own count. A CPU the
+			 * published topology does not know about
+			 * holds no resident, no seat and no lane,
+			 * so it counts for nothing and the gates
+			 * below compare against the present CPUs
+			 * instead.
+			 */
+			if (!topo_core[ci])
+				continue;
+			n_present++;
 			/*
 			 * The scan is the only reader of the runnable
 			 * count, so it counts the per-CPU residency here
@@ -138,8 +151,8 @@ __hidden bool balance_try_warm_seat(struct task_struct *p, struct task_ctx *tctx
 		 * fast-lane-only workload closes the seats.
 		 */
 		if (n_running + bulk_backlog + b_warm +
-			    (lat ? target_nr : 0) > nr_cpu_ids + 1 ||
-		    lat_running + fl_backlog + q_warm > nr_cpu_ids + 1) {
+		    (lat ? target_nr : 0) > n_present + 1 ||
+		    lat_running + fl_backlog + q_warm > n_present + 1) {
 			/*
 			 * A waking latency-critical task whose previous
 			 * CPU runs another latency-critical task gets an
