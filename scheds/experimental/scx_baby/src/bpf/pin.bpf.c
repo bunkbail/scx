@@ -367,7 +367,7 @@ static __noinline u32 pin_busy_sample(u64 now)
 	bpf_rcu_read_lock();
 	non_lp = cast_mask(non_lp_cpumask);
 	use_non_lp = non_lp && !bpf_cpumask_empty(non_lp);
-	total = use_non_lp ? bpf_cpumask_weight(non_lp) : (u32)nr_cpu_ids;
+	total = use_non_lp ? bpf_cpumask_weight(non_lp) : 0;
 	idle = scx_bpf_get_idle_cpumask();
 	/*
 	 * Plain bounded loops, not bpf_for: the bound is the rodata CPU
@@ -383,14 +383,32 @@ static __noinline u32 pin_busy_sample(u64 now)
 			nr_idle += (u32)bpf_cpumask_test_cpu(cpu, idle) &
 				   (u32)bpf_cpumask_test_cpu(cpu, non_lp);
 	} else if (idle) {
-		for (cpu = 0; cpu < (s32)nr_cpu_ids; cpu++)
-			nr_idle += bpf_cpumask_test_cpu(cpu, idle);
+		/*
+		 * No mask says which CPUs exist here, so the denominator
+		 * is counted in the same sweep. topo_core is zero for an
+		 * absent CPU, and the count is still branch-free: the
+		 * presence test folds into a scalar both terms multiply.
+		 */
+		for (cpu = 0; cpu < (s32)nr_cpu_ids; cpu++) {
+			u32 present = (u32)(topo_core[(u32)cpu &
+						     (BABY_MAX_CPUS - 1)] != 0);
+
+			total += present;
+			nr_idle += (u32)bpf_cpumask_test_cpu(cpu, idle) &
+				   present;
+		}
 	}
 	if (idle)
 		scx_bpf_put_cpumask(idle);
 	bpf_rcu_read_unlock();
 
-	if (!total)
+	/*
+	 * With no idle mask nothing was counted, so the window cannot
+	 * report a share: hand back the last sample instead of a ratio
+	 * built from an empty idle count. The stamp above keeps the
+	 * next sampler from repeating a scan that cannot succeed.
+	 */
+	if (!idle || !total)
 		return READ_ONCE(machine_busy_q10);
 
 	q10 = ((total - nr_idle) * 1024) / total;
@@ -1030,7 +1048,13 @@ __hidden __noinline s32 pin_next_unshielded(struct task_struct *p,
 	bpf_for(i, 0, nr_cpu_ids) {
 		s32 cpu = (s32)(((u32)prev_cpu + 1 + i) % nr);
 
-		if (bpf_cpumask_test_cpu(cpu, p->cpus_ptr) &&
+		/*
+		 * An absent CPU carries no topology entry and no run
+		 * queue: stepping onto one would name a CPU that cannot
+		 * run the task this walk is looking for.
+		 */
+		if (topo_core[(u32)cpu & (BABY_MAX_CPUS - 1)] &&
+		    bpf_cpumask_test_cpu(cpu, p->cpus_ptr) &&
 		    !is_cpu_shielded(cpu, now))
 			return cpu;
 	}
