@@ -179,6 +179,10 @@ tick_saturation_gate(struct task_struct *p, struct task_ctx *tctx, u64 now)
 					else
 						__sync_fetch_and_add(
 							&nr_tick_preempts, 1);
+					if (is_lat_cri(tctx))
+						__sync_fetch_and_add(
+							&nr_tick_preempts_lat,
+							1);
 				}
 			}
 		}
@@ -375,17 +379,43 @@ s32 BPF_STRUCT_OPS(baby_select_cpu, struct task_struct *p,
 		if (cpu < 0 && !big_pin && is_heavy_proven(tctx))
 			cpu = pick_idle_pref(p, prev_cpu, big_cpumask);
 		if (cpu >= 0) {
-			if (stats_enabled)
+			if (stats_enabled) {
+				/*
+				 * The pick only returns CPUs of the mask it
+				 * was handed, so membership says which one
+				 * placed: the big mask for a proven heavy
+				 * task, the little mask, or the big mask
+				 * again after the little pick missed. The
+				 * tiers are disjoint, so the three cannot
+				 * collide.
+				 *
+				 * Nothing is carried between the picks: a
+				 * live slot variable would be computed with
+				 * --stats off as well, and the verifier
+				 * prunes only what sits inside this block.
+				 */
+				u32 slot = 1;
+
+				if (big_pin)
+					slot = 0;
+				else if (big_cpumask &&
+					 bpf_cpumask_test_cpu(
+						 cpu, cast_mask(big_cpumask)))
+					slot = 2;
+				__sync_fetch_and_add(&nr_compact[slot & 3], 1);
 				__sync_fetch_and_add(
 					&nr_wake_land[cpu_dist(prev_cpu,
-								       cpu)],
+							       cpu)],
 					1);
+			}
 			scx_bpf_dsq_insert(p, SCX_DSQ_LOCAL,
 					   task_slice(tctx), 0);
 			if (stats_enabled)
 				__sync_fetch_and_add(&nr_direct_dispatches, 1);
 			return cpu;
 		}
+		if (stats_enabled)
+			__sync_fetch_and_add(&nr_compact[3], 1);
 	}
 
 	/*

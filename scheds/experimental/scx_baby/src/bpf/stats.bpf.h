@@ -95,11 +95,16 @@ extern volatile u64 nr_wait_wg_max[BABY_WDEPTH_NR * BABY_WG_NR];
 extern volatile u64 nr_wait_wg_slow[BABY_WDEPTH_NR * BABY_WG_NR];
 
 /*
- * Saturation preemption instrument: the victims ops.tick() cut short
+ * Saturation preemption instrument: victims ops.tick() cut short
  * because a latency-critical task waited at a queue head, split by
- * where the waiter sat (the shared queue or the CPU's own seat).
+ * where the waiter sat. The latency-critical row counts the cuts the
+ * resident exemption normally prevents: under the default profile the
+ * seat guard can park a latency-critical arrival behind a
+ * latency-critical resident, and only this counter shows how often the
+ * tick then trades one for the other.
  */
 extern volatile u64 nr_tick_preempts, nr_tick_preempts_warm;
+extern volatile u64 nr_tick_preempts_lat;
 
 /*
  * Tick cuts whose waiter the following dispatch did not serve: the
@@ -134,6 +139,16 @@ extern volatile u64 nr_bulk_backstop;
  * the tick.
  */
 extern volatile u64 nr_wake_preempts;
+
+/*
+ * Wake-compaction placements by outcome: 0 big-tier pin hit, 1 little
+ * hit, 2 heavy-task fallback to a big CPU after the little pick missed,
+ * 3 the block was entered and found no CPU at all. A histogram rather
+ * than a hit count because the block pays its cost on every light wake
+ * that enters it, misses included, and a miss is what the caller then
+ * hands to the idle selector.
+ */
+extern volatile u64 nr_compact[4];
 
 /*
  * Where each arrival type landed: wake or rotation, warm seat or

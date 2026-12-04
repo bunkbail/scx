@@ -174,6 +174,26 @@ volatile u64 nr_census_seat[BABY_CENSUS_NR];
 volatile u64 nr_census_shared[BABY_CENSUS_NR];
 
 /*
+ * The two p25 instruments. They are declared last on purpose: a new
+ * global anywhere above them would shift the offset of every counter
+ * after it, and a changed map-value offset perturbs the verified
+ * instruction count of every program that touches those counters. The
+ * commit's gate is "no instruction moves unless the new instrument
+ * runs", so the existing layout has to stay put.
+ *
+ * nr_compact is indexed by outcome: 0 big-tier pin hit, 1 little hit,
+ * 2 heavy-task fallback to a big CPU after the little pick missed, 3
+ * the block was entered and found no CPU. A miss is counted because
+ * the block pays its cost on every entry and then hands the wake to
+ * the idle selector.
+ *
+ * nr_tick_preempts_lat counts the tick cuts whose resident was itself
+ * latency critical, the trade the resident exemption normally prevents.
+ */
+volatile u64 nr_compact[4];
+volatile u64 nr_tick_preempts_lat;
+
+/*
  * Raise a diagnostic maximum. The bucket is read once, and the CAS only
  * stores when it still holds that value, so a retry can never write a
  * smaller maximum over a larger one: re-reading the target before the

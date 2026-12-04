@@ -732,6 +732,8 @@ pub struct Metrics {
     pub nr_tick_preempts: u64,
     #[stat(desc = "Victims cut short at ops.tick for a warm-seat waiter")]
     pub nr_tick_preempts_warm: u64,
+    #[stat(desc = "Tick cuts whose resident was latency critical")]
+    pub nr_tick_preempts_lat: u64,
     #[stat(desc = "Tick cuts whose fast-lane waiter the next dispatch refused")]
     pub nr_tick_cut_refused: u64,
     #[stat(desc = "Latency-critical tasks requeued from an RT lease")]
@@ -746,6 +748,8 @@ pub struct Metrics {
     pub nr_bulk_backstop: u64,
     #[stat(desc = "Lat-cri wakees preempting a running non-lat-cri victim at wake")]
     pub nr_wake_preempts: u64,
+    #[stat(desc = "Wake-compaction placements: big pin, little, heavy-fg fallback, miss")]
+    pub nr_compact: Vec<u64>,
     #[stat(desc = "Direct dispatches to an idle CPU, by distance")]
     pub nr_land: Ranks,
     #[stat(desc = "ops.select_cpu() idle picks by distance")]
@@ -818,9 +822,12 @@ impl Metrics {
                 "  stats instrument off: this scheduler instance was started without --stats"
             )?;
         }
+        // The compaction histogram is fixed at four outcomes; a snapshot
+        // that carries fewer prints zero instead of shifting the row.
+        let cp = |i: usize| self.nr_compact.get(i).copied().unwrap_or(0);
         writeln!(
             w,
-            "[{}] tasks -> r: {:>2} | dispatch -> d: {:<5} s: {:<5} | preempt: {:<5} latref: {:<5} tick: {:<4}+{:<4} tkref: {:<4} | d1pull: {:<4}+{:<4} | bkstop: {:<4} | wkpre: {:<5} | lease: {:<4}/{:<4} | boost: {:<4} | sticky: {:<5} | warm: {:<5} | cold: {:<5}",
+            "[{}] tasks -> r: {:>2} | dispatch -> d: {:<5} s: {:<5} | preempt: {:<5} latref: {:<5} tick: {:<4}+{:<4} tkref: {:<4} | d1pull: {:<4}+{:<4} | bkstop: {:<4} | wkpre: {:<5} | lease: {:<4}/{:<4} | boost: {:<4} | sticky: {:<5} | warm: {:<5} | cold: {:<5} | compact: {}/{}/{}/{} | tklat: {:<4}",
             crate::SCHEDULER_NAME,
             self.nr_running,
             self.nr_direct_dispatches,
@@ -840,6 +847,11 @@ impl Metrics {
             self.nr_sticky,
             self.nr_arr_seat,
             self.nr_coldspreads,
+            cp(0),
+            cp(1),
+            cp(2),
+            cp(3),
+            self.nr_tick_preempts_lat,
         )?;
         writeln!(
             w,
@@ -951,13 +963,13 @@ impl Metrics {
     metrics_delta! {
         sub: nr_direct_dispatches, nr_preemptions, nr_preempt_refused_lat,
              nr_boosts, nr_sticky, nr_coldspreads, nr_tick_preempts,
-             nr_tick_preempts_warm, nr_tick_cut_refused, nr_lease_requeues,
-             nr_home_takebacks, nr_depth1_pulls, nr_depth1_pulls_seat,
-             nr_bulk_backstop, nr_wake_preempts, nr_seat_self, nr_arr_seat,
-             nr_arr_shared, nr_arr_wake_seat, nr_arr_wake_shared,
-             nr_arr_rot_seat, nr_arr_rot_shared;
+             nr_tick_preempts_warm, nr_tick_preempts_lat, nr_tick_cut_refused,
+             nr_lease_requeues, nr_home_takebacks, nr_depth1_pulls,
+             nr_depth1_pulls_seat, nr_bulk_backstop, nr_wake_preempts,
+             nr_seat_self, nr_arr_seat, nr_arr_shared, nr_arr_wake_seat,
+             nr_arr_wake_shared, nr_arr_rot_seat, nr_arr_rot_shared;
         copy: nr_running, stats_enabled, wait_max;
-        vec: nr_class, nr_lane;
+        vec: nr_class, nr_lane, nr_compact;
         nested: nr_land, nr_wake_land, nr_seat_move, nr_pull_land, wait_n,
                 wait_ns, wait_slow, wait_cls, wait_type, wait_lcri,
                 wait_wg, census,
@@ -1041,6 +1053,7 @@ mod tests {
             nr_lane: vec![5, 6],
             nr_tick_preempts: 19,
             nr_tick_preempts_warm: 23,
+            nr_tick_preempts_lat: 67,
             nr_tick_cut_refused: 29,
             nr_lease_requeues: 47,
             nr_home_takebacks: 53,
@@ -1048,6 +1061,7 @@ mod tests {
             nr_depth1_pulls_seat: 37,
             nr_bulk_backstop: 41,
             nr_wake_preempts: 43,
+            nr_compact: vec![2, 3, 5, 7],
             nr_land: Ranks {
                 r_self: 1,
                 r_sib: 2,
@@ -1193,7 +1207,7 @@ mod tests {
     /// The recorded output of `sample_metrics()`. The trailing spaces on
     /// the summary line are part of the format and are spelled out.
     const GOLDEN: &str = concat!(
-        "[scx_baby] tasks -> r:  7 | dispatch -> d: 11    s: 79    | preempt: 17    latref: 0     tick: 19  +23   tkref: 29   | d1pull: 31  +37   | bkstop: 41   | wkpre: 43    | lease: 47  /53   | boost: 59   | sticky: 61    | warm: 73    | cold: 71\x20\x20\x20\n",
+        "[scx_baby] tasks -> r:  7 | dispatch -> d: 11    s: 79    | preempt: 17    latref: 0     tick: 19  +23   tkref: 29   | d1pull: 31  +37   | bkstop: 41   | wkpre: 43    | lease: 47  /53   | boost: 59   | sticky: 61    | warm: 73    | cold: 71    | compact: 2/3/5/7 | tklat: 67\x20\x20\n",
         "  class[[1, 2, 3, 4]] lane[bulk 5 fast 6]\n",
         "  land: self 4.8% sib 9.5% l2 14.3% llc 19.0% node 23.8% far 28.6% | wake: self 7.4% sib 11.1% l2 14.8% llc 18.5% node 22.2% far 25.9%\n",
         "  seatmove: self 9.1% sib 12.1% l2 15.2% llc 18.2% node 21.2% far 24.2% | pull: self 10.3% sib 12.8% l2 15.4% llc 17.9% node 20.5% far 23.1%\n",
