@@ -616,6 +616,12 @@ static __noinline void pin_try_promote(struct task_struct *p,
  * before the roll reads the count of the window before last, which is
  * one window of staleness on a 200ms clock.
  *
+ * A sample that lands between the CAS and the exchange still increments
+ * pin_crowd_cur, and the exchange carries that value into
+ * pin_crowd_prev: it counts toward the window that just closed, not the
+ * one the roller opened. That keeps the loss to one sample at the
+ * boundary instead of a torn pair.
+ *
  * The count is per sample, not per task: a task rolls its own window at
  * most once per TIME_PERIOD, so it lands in a census window once, or
  * twice only at a boundary both clocks cross together.
