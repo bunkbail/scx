@@ -59,8 +59,10 @@ accepted `-d`.
 A task that sleeps before consuming its deadline and is a `SCHED_NORMAL`
 task is treated as interactive: it earns a cumulative one-step boost of
 its effective nice level, floored at -20, which pulls its future deadlines
-earlier. `SCHED_IDLE` and `SCHED_BATCH` tasks keep their requested lower
-share.
+earlier. The boost is repaid when the task stops giving the CPU up early:
+a stop after a run at least as long as the base slice, or a sleep that
+reached the deadline, takes one step back. `SCHED_IDLE` and
+`SCHED_BATCH` tasks keep their requested lower share and never earn one.
 
 The deadline is also the base time slice. A foreground task gets four times
 the base slice, and an arrival that faces a deep backlog gets the same

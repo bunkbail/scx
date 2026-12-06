@@ -269,7 +269,7 @@ __hidden void class_on_runnable(struct task_ctx *tctx, u64 enq_flags, u64 now)
 /*
  * dequeue_entity(DEQUEUE_SLEEP): a task that goes to sleep before
  * consuming its deadline is treated as interactive and earns one
- * priority boost step.
+ * priority boost step; a task that ran its slice out gives one back.
  */
 __hidden void class_boost_on_sleep(struct task_struct *p, struct task_ctx *tctx,
 			  bool runnable, u64 now)
@@ -279,12 +279,34 @@ __hidden void class_boost_on_sleep(struct task_struct *p, struct task_ctx *tctx,
 	 * SCHED_BATCH asked for a lower share, and the boost is a fair
 	 * scheduling construct, not a latency hint for every policy.
 	 */
-	if (!runnable && p->policy == BABY_SCHED_NORMAL &&
-	    !reached_deadline(tctx, now) &&
+	if (p->policy != BABY_SCHED_NORMAL)
+		return;
+
+	/*
+	 * last_run_ns < deadline_ns is what separates an early sleep from
+	 * a sleep after a full slice: ops.tick() rolls the deadline as
+	 * soon as it is reached, so reached_deadline() alone reads a
+	 * task that has just run its slice out as one that still has
+	 * time left.
+	 */
+	if (!runnable && !reached_deadline(tctx, now) &&
+	    tctx->last_run_ns < deadline_ns &&
 	    task_nice(p, tctx) > MIN_NICE) {
 		tctx->boost++;
 		if (stats_enabled)
 			__sync_fetch_and_add(&nr_boosts, 1);
+	} else if (tctx->boost > 0 &&
+		   (reached_deadline(tctx, now) ||
+		    tctx->last_run_ns >= deadline_ns)) {
+		/*
+		 * The slice was consumed: the run was at least as long as
+		 * the base slice, or the sleep landed with the deadline
+		 * still behind. Both conjuncts matter: ops.tick() rolls the
+		 * deadline as soon as it is reached, so a sleep after a
+		 * full slice usually reads reached_deadline() as false and
+		 * only the run length identifies it.
+		 */
+		tctx->boost--;
 	}
 }
 
