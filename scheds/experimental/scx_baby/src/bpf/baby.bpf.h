@@ -114,6 +114,29 @@ _Static_assert(FOREGROUND_WAKE_FREQ <= 100,
 	       "the wake sample is capped at 100, so a higher bar is unreachable");
 _Static_assert(WAKELESS_DEMOTE_NS > 100ULL * NSEC_PER_MSEC / LAT_CRI_WAKE_FREQ,
 	       "a task at the latency bar must not be demoted between wakes");
+/*
+ * Consecutive slow wakes after which the peak hold halves instead of
+ * decaying 1/64. Four is a sustained drop in cadence rather than a
+ * hitch, and it is short enough that a throttled frame thread loses the
+ * class while it is still throttled.
+ */
+#define SLOW_WAKE_CAP		4
+/*
+ * The sleep above which a wake is slow: 50ms, the 20Hz boundary. It is
+ * where the rounded-up 3:1 blend turns over. The fixed point of
+ * (3 * a + raw + 3) >> 2 is 5 for a sample of 2, one wake per 50ms, so a
+ * waker at the floor still holds the class bar, while a sample of 1, one
+ * wake per 100ms, settles at 4 and falls below it. Everything
+ * frame-paced sleeps under the floor (24/30/40/60Hz sleep 41.7/33/25/
+ * 16.7ms), and a thread whose wake was merely queued reports a lower
+ * rate while it slept short, which resets the count instead of ageing
+ * the hold.
+ */
+#define SLEEP_SLOW_NS		(50ULL * NSEC_PER_MSEC)
+_Static_assert(SLEEP_SLOW_NS >= 100ULL * NSEC_PER_MSEC / 2,
+	       "a 20Hz waker must not be aged as slow");
+_Static_assert(SLEEP_SLOW_NS < 100ULL * NSEC_PER_MSEC,
+	       "a 10Hz waker must be aged as slow");
 #define MIN_NICE		(-20)
 #define MAX_RT_PRIO		100
 #define MAX_PRIO		(MAX_RT_PRIO + 40)
@@ -241,16 +264,24 @@ struct task_ctx {
 	 * Peak hold of wakeup_freq, the latency-critical credit. The
 	 * EWMA is blended 50/50 until four samples exist and 3:1 after
 	 * that, and the peak rises only once the four-sample warmup is
-	 * done. The hold then decays by 1/64 per wake only while above
-	 * 64 (a shift of a value below 64 is zero), so it falls from a
-	 * spike to 63 and stays there. 63 is far above the class bar
-	 * (5): on wakes alone the latency class latches once earned, by
-	 * design. A real wake-rate decay would strip the class from a
-	 * frame-paced thread the moment overcommit throttles its frame
-	 * rate, which is the state the credit exists for. The latch is
-	 * only safe while the task keeps waking: one that stops is
+	 * done.
+	 *
+	 * Decay follows the sleep the task is still taking, not its wake
+	 * interval: a wake after a sleep at or under SLEEP_SLOW_NS ages
+	 * the hold by 1/64 (zero below 64) and resets the slow count,
+	 * while a wake after a longer sleep counts one slow wake and
+	 * SLOW_WAKE_CAP consecutive ones halve the hold. The interval
+	 * test would age a prompt waker whose wake was merely queued, so
+	 * the gate is the sleep itself. A 24/30/40/60Hz thread therefore
+	 * keeps the class it earned through overcommit, and one that has
+	 * dropped to 10Hz loses it within a few wakes instead of holding
+	 * it for its lifetime.
+	 *
+	 * A task that stops waking entirely never re-enters
+	 * class_on_runnable(), so the hold alone would keep it: it is
 	 * demoted by update_bursts() after WAKELESS_DEMOTE_NS of runtime
-	 * (seat guard only), so a burst-then-hog cannot keep the class.
+	 * without a wake (seat guard only), so a burst-then-hog cannot
+	 * keep the class either way.
 	 */
 	u32 peak_freq;
 
@@ -342,6 +373,16 @@ struct task_ctx {
 	 */
 	u32 duty_q10;
 	u8 pin_streak;
+	/*
+	 * Consecutive wakes that followed a sleep longer than
+	 * SLEEP_SLOW_NS, capped at SLOW_WAKE_CAP. The peak hold halves
+	 * once the cap is reached rather than decaying 1/64, so a task
+	 * that stopped meeting the floor loses the class within a few
+	 * wakes. A wake after a short sleep resets the count, which is
+	 * what keeps a prompt waker whose wake was queued from being
+	 * aged as if it had slowed down.
+	 */
+	u32 slow_wakes;
 	u64 pin_window;
 
 	/*

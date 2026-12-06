@@ -195,6 +195,16 @@ __hidden void class_on_runnable(struct task_ctx *tctx, u64 enq_flags, u64 now)
 
 	{
 		u64 delta = now - tctx->last_woke_at;
+		/*
+		 * The time the task actually slept, not the wake interval.
+		 * last_acc_at is stamped when the task stops running and
+		 * nothing touches it until the next wake, so the pair is
+		 * the sleep; delta also carries the queue wait before the
+		 * last run, which is how a prompt 5ms thread read as a
+		 * 10Hz waker under overcommit.
+		 */
+		u64 sleep_ns = tctx->last_acc_at && now > tctx->last_acc_at ?
+			       now - tctx->last_acc_at : 0;
 		u64 raw;
 
 		tctx->last_woke_at = now;
@@ -219,7 +229,26 @@ __hidden void class_on_runnable(struct task_ctx *tctx, u64 enq_flags, u64 now)
 			 */
 			if (!tctx->peak_freq)
 				tctx->wake_samples = 0;
-			tctx->peak_freq -= tctx->peak_freq >> 6;
+			/*
+			 * A pause is one slow wake unless the stamp says
+			 * the task slept a short time: an interval of a
+			 * second or more whose sleep is under the floor
+			 * means the task ran for most of that second, so
+			 * it did not slow down and a run of such wakes
+			 * must not halve the hold. With no stamp at all
+			 * the pause counts as slow, which is the task
+			 * that slept a second or more by definition.
+			 */
+			if (sleep_ns == 0 || sleep_ns > SLEEP_SLOW_NS) {
+				if (tctx->slow_wakes < SLOW_WAKE_CAP)
+					tctx->slow_wakes++;
+			} else {
+				tctx->slow_wakes = 0;
+			}
+			if (tctx->slow_wakes >= SLOW_WAKE_CAP)
+				tctx->peak_freq >>= 1;
+			else
+				tctx->peak_freq -= tctx->peak_freq >> 6;
 			return;
 		}
 
@@ -246,17 +275,37 @@ __hidden void class_on_runnable(struct task_ctx *tctx, u64 enq_flags, u64 now)
 		}
 
 		/*
-		 * The peak is the latency credit. Decay it on every
-		 * sample (a shift below 64 is zero, so the hold stays
-		 * above the bar once earned), then let it rise once the
-		 * four-sample warmup is done. The warmup itself rejects
-		 * a single spike: one 100 sample followed by three slow
+		 * A slow wake is one that followed a sleep longer than the
+		 * floor, whatever the interval says: under overcommit the
+		 * interval also carries the queue wait before the task
+		 * ran, so a prompt waker whose wake was delayed is not
+		 * slow. It resets the count instead, which is what stops a
+		 * 5ms thread reading 10Hz from losing a class it earns.
+		 */
+		if (sleep_ns > SLEEP_SLOW_NS) {
+			if (tctx->slow_wakes < SLOW_WAKE_CAP)
+				tctx->slow_wakes++;
+		} else if (sleep_ns > 0) {
+			tctx->slow_wakes = 0;
+		}
+
+		/*
+		 * The peak is the latency credit. A waker still meeting
+		 * the floor ages it by 1/64 (a shift below 64 is zero, so
+		 * its credit survives); one that has slept longer than
+		 * the floor SLOW_WAKE_CAP times in a row halves it on
+		 * every further wake. Then let it rise once the
+		 * four-sample warmup is done. The warmup itself rejects a
+		 * single spike: one 100 sample followed by three slow
 		 * ones blends down to 7, and the peak cannot arm before
 		 * the fourth sample. Wakes alone cannot demote a task
 		 * that stopped waking; update_bursts() drops the hold
 		 * after WAKELESS_DEMOTE_NS of runtime without one.
 		 */
-		tctx->peak_freq -= tctx->peak_freq >> 6;
+		if (tctx->slow_wakes >= SLOW_WAKE_CAP)
+			tctx->peak_freq >>= 1;
+		else
+			tctx->peak_freq -= tctx->peak_freq >> 6;
 		if (tctx->wake_samples >= WAKE_SANE_MIN) {
 			u32 cand = (u32)tctx->wakeup_freq;
 
@@ -349,6 +398,7 @@ __hidden void class_init_task(struct task_ctx *tctx, struct task_struct *p, u64 
 	tctx->wakeup_freq = 0;
 	tctx->peak_freq = 0;
 	tctx->wake_samples = 0;
+	tctx->slow_wakes = 0;
 	tctx->wakeless_ns = 0;
 	tctx->prev_bursts = 0;
 	{

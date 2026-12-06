@@ -149,13 +149,21 @@ wakes and do not sample the average.
 
 The wake-rate signal is a peak hold. The EWMA is blended 50/50 over the
 first four samples and 3:1 after that, both rounding up so a rate at the
-class bar (5) can actually reach it. The peak is armed only after four
-completed samples, so a fork interval or a single startup spike cannot
-latch it. Once armed the hold decays only above 64 wakes per 100ms,
-while the class bar sits at 5. A task that has once earned a wake rate
-keeps its class for its lifetime. A real decay would strip the class
-from a frame-paced game thread the moment CPU overcommit throttles its
-frame rate, which is the state the credit exists for.
+class bar (5) can reach it. The peak is armed only after four completed
+samples, so a fork interval or a single startup spike cannot latch it.
+Once armed the hold ages by one part in 64 per wake while the task keeps
+sleeping at or under 50ms, and it halves on each wake once four
+consecutive sleeps have run longer than that floor. The test is the
+sleep, not the wake interval: under overcommit the interval also carries
+the queue wait before the task ran, so a 60Hz thread whose wake was
+queued must not be aged as if it had slowed. 50ms is the 20Hz boundary,
+and it is where the rounded-up 3:1 blend turns over: its fixed point is
+5 for a sample of 2, one wake per 50ms, and 4 for a sample of 1. A
+thread still sleeping at 50ms or less therefore keeps the class it
+earned, and one that has dropped to 10Hz loses it within a few wakes
+rather than holding it for its lifetime. A task that stops waking
+entirely never re-enters the wake path, so it is demoted once it has run
+without a wake for the wakeless demotion interval.
 
 - **Latency-critical**: a smoothed wake rate of at least 5 wakes per
   100ms (50Hz) sustained for four samples, whatever its burst size. A
