@@ -608,6 +608,23 @@ static __noinline void pin_try_promote(struct task_struct *p,
 }
 
 /*
+ * The crowd census. The window stamp has one roller: the CAS elects it,
+ * and that roller swaps the closing window's qualifier count into
+ * pin_crowd_prev and restarts the count at zero. A task that samples
+ * after the roll adds to the new window, so the two counters are never
+ * torn across a rollover and no lock is needed; a task that samples
+ * before the roll reads the count of the window before last, which is
+ * one window of staleness on a 200ms clock.
+ *
+ * The count is per sample, not per task: a task rolls its own window at
+ * most once per TIME_PERIOD, so it lands in a census window once, or
+ * twice only at a boundary both clocks cross together.
+ */
+static u64 pin_crowd_win;
+static u32 pin_crowd_cur;
+static u32 pin_crowd_prev;
+
+/*
  * Sample a closed 200ms window into the task's duty. Called from the
  * tick right after the burst tracker rolls the window, so the sample
  * is the runtime the task accumulated in the window that just closed;
@@ -620,7 +637,7 @@ __hidden __noinline void pin_account(struct task_struct *p,
 {
 	struct pin_slot *slot;
 	struct pin_slot_snap s0 = {};
-	u64 raw;
+	u64 raw, win;
 	u32 duty, key = 0;
 
 	if (tctx->pin_window == tctx->start_time)
@@ -635,6 +652,24 @@ __hidden __noinline void pin_account(struct task_struct *p,
 	tctx->duty_q10 = duty;
 	tctx->pin_streak = duty >= BABY_PIN_PROMOTE1 ?
 			   (u8)MIN((u32)tctx->pin_streak + 1, 255) : 0;
+
+	/*
+	 * Crowd census, once per window per task. The stamp elects one
+	 * roller per census window; every other caller compares against
+	 * it and adds to the window the roller opened. A machine whose
+	 * tasks hold the promotion bar across the streak is saturated
+	 * on its own work, and a pin there costs the tasks it starves
+	 * more than it gives the one it holds a core for.
+	 */
+	win = READ_ONCE(pin_crowd_win);
+	if ((s64)(now - win) >= (s64)TIME_PERIOD &&
+	    __sync_bool_compare_and_swap(&pin_crowd_win, win, now))
+		WRITE_ONCE(pin_crowd_prev,
+			   __sync_lock_test_and_set(&pin_crowd_cur, 0));
+
+	if (duty >= BABY_PIN_PROMOTE1 &&
+	    tctx->pin_streak >= BABY_PIN_STREAK_NEED)
+		__sync_fetch_and_add(&pin_crowd_cur, 1);
 
 	/*
 	 * The owner refreshes its slot, or gives it back once its duty
@@ -661,6 +696,7 @@ __hidden __noinline void pin_account(struct task_struct *p,
 		 * holding a core for a pair that no longer exists.
 		 */
 		bool pair_lost = false;
+		bool crowded, slot1_busy;
 		s32 cur_home, old_home, old_sib;
 		bool bad_aff;
 
@@ -678,6 +714,20 @@ __hidden __noinline void pin_account(struct task_struct *p,
 					  READ_ONCE(slot->core_id)));
 		}
 
+		/*
+		 * The two release reasons that come from the machine
+		 * rather than from this task: a census window at or above
+		 * the crowd bar, and a machine whose busy share passed
+		 * the release bar while slot 1 was held. Both are read
+		 * before the lock: a slot released on either is released
+		 * through the same clean path as a duty release, and the
+		 * predicates are a sample, so a stale read costs one
+		 * window at most.
+		 */
+		crowded = READ_ONCE(pin_crowd_prev) >= BABY_PIN_CROWD_MAX;
+		slot1_busy = key == 1 &&
+			     READ_ONCE(machine_busy_q10) > BABY_PIN_BUSY_REL;
+
 		if (!pin_slot_lock(slot))
 			return;
 		if (READ_ONCE(slot->pid) != (u32)p->pid) {
@@ -689,7 +739,8 @@ __hidden __noinline void pin_account(struct task_struct *p,
 		bad_aff = cur_home < 0 || (u32)cur_home >= nr_cpu_ids ||
 			  !bpf_cpumask_test_cpu(cur_home, p->cpus_ptr);
 
-		if (duty < BABY_PIN_RELEASE0 || pair_lost || bad_aff) {
+		if (duty < BABY_PIN_RELEASE0 || pair_lost || bad_aff ||
+		    crowded || slot1_busy) {
 			old_home = cur_home;
 			old_sib = slot->sib_cpu;
 			WRITE_ONCE(slot->pid, 0);
@@ -705,6 +756,17 @@ __hidden __noinline void pin_account(struct task_struct *p,
 		}
 		return;
 	}
+
+	/*
+	 * A crowded machine refuses a new claim. The census above the bar
+	 * means several tasks are holding the promotion bar across the
+	 * streak, so a core taken for this one starves work that would
+	 * otherwise run: the owners that already hold a slot gave theirs
+	 * back above, and no new slot is handed out until a window closes
+	 * under the bar again.
+	 */
+	if (READ_ONCE(pin_crowd_prev) >= BABY_PIN_CROWD_MAX)
+		return;
 
 	/*
 	 * The first sample of a task carries no history: the raw window

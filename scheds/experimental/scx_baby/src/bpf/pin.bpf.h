@@ -37,6 +37,18 @@
  *		       either slot needs before it is claimed.
  * @BABY_PIN_BUSY_MAX: machine-wide busy share, in q10, above which the
  *		       second slot stays unclaimed.
+ * @BABY_PIN_BUSY_REL: machine-wide busy share, in q10, above which the
+ *		       second slot's owner gives it back. It sits above
+ *		       @BABY_PIN_BUSY_MAX, so a pair claimed under the
+ *		       claim bar is not dropped by the sample that let it
+ *		       in; only a machine that got busier afterwards
+ *		       releases it.
+ * @BABY_PIN_CROWD_MAX: tasks that cleared @BABY_PIN_PROMOTE1 across
+ *		       @BABY_PIN_STREAK_NEED windows in one 200ms census
+ *		       window, above which the game pin gives up its
+ *		       slots and takes no new claim. Two cores held for
+ *		       one game are a loss the moment several tasks want
+ *		       them, so the pin yields instead of competing.
  * @BABY_PIN_STALE_NS: age at which a slot's owner is presumed gone and
  *		       any task may take the slot over.
  * @BABY_PIN_CHALLENGER: duty margin by which a live slot can still be
@@ -51,6 +63,8 @@ extern const volatile u32 pin_max;
 #define BABY_PIN_PROMOTE1	615	/* ~60% */
 #define BABY_PIN_STREAK_NEED	2
 #define BABY_PIN_BUSY_MAX	563	/* 55% in q10 */
+#define BABY_PIN_BUSY_REL	665	/* 65% in q10 */
+#define BABY_PIN_CROWD_MAX	4	/* qualifying tasks per 200ms */
 #define BABY_PIN_STALE_NS	(600ULL * NSEC_PER_MSEC)
 #define BABY_PIN_CHALLENGER	100	/* ~10% */
 
@@ -79,6 +93,15 @@ extern const volatile u32 pin_max;
  * whose duty a live challenger now beats by the challenger margin, can
  * be taken over, so a process that stops using the pin does not hold
  * the core forever.
+ *
+ * Holding a core is only worth it on a machine with room for it. The
+ * pin therefore carries a crowd census: the tasks that clear
+ * @BABY_PIN_PROMOTE1 across @BABY_PIN_STREAK_NEED windows are counted
+ * per 200ms window, and a closed window at or above @BABY_PIN_CROWD_MAX
+ * makes every slot owner give its core back and refuses new claims. The
+ * second slot is additionally released once the machine's sampled busy
+ * share passes @BABY_PIN_BUSY_REL, which is above the bar that admitted
+ * it.
  *
  * The slot is guarded by a seqlock on seq: even is idle, odd means a
  * writer holds the slot. A writer takes it before its first store and
