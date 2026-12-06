@@ -180,6 +180,14 @@ extern const volatile bool plain_vtime;
 extern const volatile u64 vtime_lag_ns;
 
 /*
+ * The largest run one stop may charge: a task renewed in place
+ * accumulates across the renewals, and the weight division multiplies
+ * by a hundred before it divides. The tick projects the same charge
+ * forward from the resident's own run, so both sites read one bound.
+ */
+#define BABY_VTIME_CHARGE_MAX_NS	NSEC_PER_SEC
+
+/*
  * The wait/census instrument and the distance histograms run; set
  * from --stats at load.
  */

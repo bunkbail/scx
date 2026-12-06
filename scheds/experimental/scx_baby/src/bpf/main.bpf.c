@@ -59,13 +59,6 @@ const volatile u32 pin_max = 2;
 #define BABY_VTIME_WAKE_FREQ_MAX	1024
 
 /*
- * The largest run one stop may charge: a task renewed in place
- * accumulates across the renewals, and the weight division multiplies
- * by a hundred before it divides.
- */
-#define BABY_VTIME_CHARGE_MAX_NS	NSEC_PER_SEC
-
-/*
  * The most slices a yield pushes the task behind on the node clock:
  * repeated yields cannot compound the lead past this.
  */

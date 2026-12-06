@@ -22,6 +22,9 @@
  *   saturation;
  * - the victim has held the CPU for at least the protect window, so a
  *   task that just got the CPU keeps it;
+ * - under --plain-vtime the head must still be ahead of the resident
+ *   once the resident's current run is charged to its virtual time, so
+ *   a node queue whose head is not actually ahead cannot cut it;
  * - for a shared-queue head, one CPU at a time claims it: the per-CPU
  *   ticks would otherwise all preempt for the same waiter. The claim
  *   is per node and carries the waiter's pid, so it neither suppresses
@@ -123,6 +126,33 @@ tick_saturation_gate(struct task_struct *p, struct task_ctx *tctx, u64 now)
 						dsq_peek_allowed(
 							plain_1x ? (u64)node :
 							fl_node2dsq(node), cpu);
+
+					/*
+					 * --plain-vtime orders the
+					 * node queue by virtual time,
+					 * and the resident only pays
+					 * for its run at ops.stopping().
+					 * A head at or past where this
+					 * run will leave the resident
+					 * owes no more virtual time
+					 * than it does, so cutting the
+					 * resident would hand the CPU
+					 * to work that is not ahead.
+					 */
+					if (plain_vtime && head &&
+					    tctx->vtime) {
+						u64 used = tctx->run_start_ns &&
+							   now > tctx->run_start_ns ?
+							   MIN(now - tctx->run_start_ns,
+							       BABY_VTIME_CHARGE_MAX_NS) : 0;
+						u64 curr_vt = tctx->vtime +
+							scale_by_task_weight_inverse(p,
+										     used);
+
+						if ((s64)(head->scx.dsq_vtime -
+							  curr_vt) >= 0)
+							head = NULL;
+					}
 
 					/*
 					 * A pinned resident already holds
