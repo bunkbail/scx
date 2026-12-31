@@ -62,6 +62,12 @@ enum consts {
 	BABY_MAX_NODES = (BABY_CPU_DSQ_BASE - BABY_FL_NODE_DSQ_BASE),
 
 	/*
+	 * Slots in the BPF -> userspace GPU-check queue for the game pin.
+	 * Power of two so the overflow cursor masks without a division.
+	 */
+	BABY_PIN_ASK_NR = 8,
+
+	/*
 	 * Instrumentation widths, shared with src/stats.rs through bindgen
 	 * so the Rust side cannot drift from the BPF arrays it reads.
 	 */

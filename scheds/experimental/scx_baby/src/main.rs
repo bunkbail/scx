@@ -19,13 +19,15 @@ use stats::WaitB;
 use stats::WaitCls;
 use stats::WaitGateMiss;
 use stats::{WaitLCRI, WaitType};
+use std::collections::HashMap;
 use std::mem::MaybeUninit;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicU32;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use anyhow::Result;
@@ -509,6 +511,81 @@ impl Mode {
     }
 }
 
+/// Whether a file descriptor's target is a GPU device node.
+fn is_gpu_node(target: &Path) -> bool {
+    let target = target.as_os_str().as_encoded_bytes();
+    target.starts_with(b"/dev/dri/") || target.starts_with(b"/dev/nvidia")
+}
+
+/// Whether the process holds a GPU open. A process that is gone, or whose
+/// descriptors cannot be read, does not.
+fn has_gpu_open(proc_root: &Path, tgid: u32) -> bool {
+    let Ok(fds) = std::fs::read_dir(proc_root.join(tgid.to_string()).join("fd")) else {
+        return false;
+    };
+    fds.flatten()
+        .any(|fd| std::fs::read_link(fd.path()).is_ok_and(|target| is_gpu_node(&target)))
+}
+
+/// How long a process found without a GPU stays cached before `/proc/<tgid>/fd`
+/// is scanned again. Keeps a busy non-GPU process with many open descriptors
+/// from being walked every second while still picking up late GPU opens.
+const PIN_DENY_TTL: Duration = Duration::from_secs(5);
+
+struct PinVerifier {
+    denied: HashMap<u32, Instant>,
+}
+
+impl PinVerifier {
+    fn new() -> Self {
+        Self {
+            denied: HashMap::new(),
+        }
+    }
+
+    /// Drain the BPF ask slots atomically, clear a stale approval whose
+    /// process has exited, and publish the newest GPU-holding process.
+    ///
+    /// Both targets live in the BPF map's `.bss`, which BPF mutates
+    /// concurrently, so every read and write goes through raw-pointer
+    /// atomics rather than `&mut` references.
+    fn poll(
+        &mut self,
+        proc_root: &Path,
+        now: Instant,
+        ask: *mut [u32; consts_BABY_PIN_ASK_NR as usize],
+        game: *mut u32,
+    ) {
+        // SAFETY: `game` points to a naturally aligned u32 in `.bss`.
+        let game_atom = unsafe { AtomicU32::from_ptr(game) };
+        let cur = game_atom.load(Ordering::Relaxed);
+        if cur != 0 && !proc_root.join(cur.to_string()).exists() {
+            let _ = game_atom.compare_exchange(cur, 0, Ordering::Relaxed, Ordering::Relaxed);
+        }
+
+        self.denied.retain(|_, exp| *exp > now);
+
+        let base = ask.cast::<u32>();
+        let mut approved = 0u32;
+        for i in 0..consts_BABY_PIN_ASK_NR as usize {
+            // SAFETY: `base.add(i)` is in bounds of the `.bss` array and
+            // every element is a naturally aligned u32.
+            let tgid = unsafe { AtomicU32::from_ptr(base.add(i)) }.swap(0, Ordering::Relaxed);
+            if tgid == 0 || tgid == approved || self.denied.contains_key(&tgid) {
+                continue;
+            }
+            if has_gpu_open(proc_root, tgid) {
+                approved = tgid;
+            } else {
+                self.denied.insert(tgid, now + PIN_DENY_TTL);
+            }
+        }
+        if approved != 0 {
+            game_atom.store(approved, Ordering::Relaxed);
+        }
+    }
+}
+
 /// Publish every rodata field the profile resolves to.
 ///
 /// `init()` resolves the live argv; `load_synthetic()` resolves each
@@ -571,6 +648,8 @@ struct Scheduler<'a> {
      */
     struct_ops: Option<libbpf_rs::Link>,
     stats_server: StatsServer<(), Metrics>,
+    game_pin: bool,
+    pin_verifier: PinVerifier,
     skel: BpfSkel<'a>,
 }
 
@@ -789,6 +868,8 @@ impl<'a> Scheduler<'a> {
         Ok(Self {
             struct_ops,
             stats_server,
+            game_pin: mode.game_pin,
+            pin_verifier: PinVerifier::new(),
             skel,
         })
     }
@@ -956,11 +1037,30 @@ impl<'a> Scheduler<'a> {
         uei_exited!(&self.skel, uei)
     }
 
+    /// Answer the game pin's questions: a busy thread belongs to a game only
+    /// if its process has a GPU open. BPF records qualifying tgids into a
+    /// small array, and userspace drains it atomically with a short negative
+    /// cache so busy non-GPU processes cannot starve a game or force repeated
+    /// descriptor scans every second.
+    fn answer_pin(&mut self) {
+        if !self.game_pin {
+            return;
+        }
+        let Some(bss_data) = self.skel.maps.bss_data.as_mut() else {
+            return;
+        };
+        let ask = std::ptr::addr_of_mut!(bss_data.pin_ask_tgids);
+        let game = std::ptr::addr_of_mut!(bss_data.pin_game_tgid);
+        self.pin_verifier
+            .poll(Path::new("/proc"), Instant::now(), ask, game);
+    }
+
     fn run(&mut self, shutdown: Arc<AtomicBool>) -> Result<UserExitInfo> {
         let (res_ch, req_ch) = self.stats_server.channels();
         let mut stats_alive = true;
 
         while !shutdown.load(Ordering::Relaxed) && !self.exited() {
+            self.answer_pin();
             match req_ch.recv_timeout(Duration::from_secs(1)) {
                 Ok(()) => {
                     /*
@@ -1141,6 +1241,79 @@ mod tests {
         assert_eq!(cpulist_span_end("3\n").unwrap(), Some(3));
         assert_eq!(cpulist_span_end("\n").unwrap(), None);
         assert!(cpulist_span_end("0-31x\n").is_err());
+    }
+
+    #[test]
+    fn has_gpu_open_finds_a_device_node() {
+        let root = std::env::temp_dir().join(format!("scx_baby-gpu-{}", std::process::id()));
+        for (tgid, target) in [
+            (1, "/dev/null"),
+            (2, "/dev/dri/renderD128"),
+            (3, "/dev/nvidia0"),
+            (4, "/home/user/dev/dri/notes"),
+        ] {
+            let fd = root.join(tgid.to_string()).join("fd");
+            std::fs::create_dir_all(&fd).unwrap();
+            std::os::unix::fs::symlink("socket:[1]", fd.join("0")).unwrap();
+            std::os::unix::fs::symlink(target, fd.join("1")).unwrap();
+        }
+        let found: Vec<bool> = (1..=5).map(|tgid| has_gpu_open(&root, tgid)).collect();
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(found, [false, true, true, false, false]);
+    }
+
+    #[test]
+    fn pin_verifier_drains_slots_caches_denials_and_clears_exited() {
+        let root = std::env::temp_dir().join(format!("scx_baby-pinv-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mk = |tgid: u32, target: &str| {
+            let fd = root.join(tgid.to_string()).join("fd");
+            std::fs::create_dir_all(&fd).unwrap();
+            std::os::unix::fs::symlink(target, fd.join("0")).unwrap();
+        };
+        for tgid in 1..=7 {
+            mk(tgid, "/dev/null");
+        }
+        mk(8, "/dev/dri/renderD128");
+
+        let mut verifier = PinVerifier::new();
+        let mut ask = [1, 2, 3, 4, 5, 6, 7, 8];
+        let mut game = 0u32;
+        let t0 = Instant::now();
+
+        // Seven non-GPU processes alongside one game: all slots drain and
+        // the game is approved in one poll.
+        verifier.poll(&root, t0, &mut ask, &mut game);
+        assert_eq!(ask, [0; consts_BABY_PIN_ASK_NR as usize]);
+        assert_eq!(game, 8);
+
+        // Process 1 opens a GPU late: ignored while inside the deny TTL,
+        // picked up once the TTL expires.
+        std::os::unix::fs::symlink("/dev/dri/renderD128", root.join("1/fd/1")).unwrap();
+        ask[0] = 1;
+        verifier.poll(&root, t0 + Duration::from_secs(1), &mut ask, &mut game);
+        assert_eq!(game, 8);
+
+        ask[0] = 1;
+        verifier.poll(
+            &root,
+            t0 + PIN_DENY_TTL + Duration::from_secs(1),
+            &mut ask,
+            &mut game,
+        );
+        assert_eq!(game, 1);
+
+        // Once the approved process exits, the stale approval is cleared.
+        std::fs::remove_dir_all(root.join("1")).unwrap();
+        verifier.poll(
+            &root,
+            t0 + PIN_DENY_TTL + Duration::from_secs(2),
+            &mut ask,
+            &mut game,
+        );
+        assert_eq!(game, 0);
+
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

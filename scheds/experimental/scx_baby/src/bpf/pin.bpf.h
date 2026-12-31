@@ -46,9 +46,10 @@
  * @BABY_PIN_CROWD_MAX: tasks that cleared @BABY_PIN_PROMOTE1 across
  *		       @BABY_PIN_STREAK_NEED windows in one 200ms census
  *		       window, above which the game pin gives up its
- *		       slots and takes no new claim. Two cores held for
- *		       one game are a loss the moment several tasks want
- *		       them, so the pin yields instead of competing.
+ *		       second slot and takes no new claim on it. Two
+ *		       cores held for one game are a loss the moment
+ *		       several tasks want them, so the pin yields one
+ *		       instead of competing.
  * @BABY_PIN_STALE_NS: age at which a slot's owner is presumed gone and
  *		       any task may take the slot over.
  * @BABY_PIN_CHALLENGER: duty margin by which a live slot can still be
@@ -94,14 +95,18 @@ extern const volatile u32 pin_max;
  * be taken over, so a process that stops using the pin does not hold
  * the core forever.
  *
- * Holding a core is only worth it on a machine with room for it. The
- * pin therefore carries a crowd census: the tasks that clear
+ * A slot goes only to a process that has a GPU open, which userspace
+ * checks when a busy thread first qualifies. Slot 0 is then the game's
+ * for as long as it stays busy.
+ *
+ * Holding a second core is only worth it on a machine with room for it.
+ * The pin therefore carries a crowd census: the tasks that clear
  * @BABY_PIN_PROMOTE1 across @BABY_PIN_STREAK_NEED windows are counted
  * per 200ms window, and a closed window at or above @BABY_PIN_CROWD_MAX
- * makes every slot owner give its core back and refuses new claims. The
- * second slot is additionally released once the machine's sampled busy
- * share passes @BABY_PIN_BUSY_REL, which is above the bar that admitted
- * it.
+ * makes the second slot's owner give its core back and refuses that slot
+ * a new claim. The second slot is additionally released once the
+ * machine's sampled busy share passes @BABY_PIN_BUSY_REL, which is above
+ * the bar that admitted it.
  *
  * The slot is guarded by a seqlock on seq: even is idle, odd means a
  * writer holds the slot. A writer takes it before its first store and

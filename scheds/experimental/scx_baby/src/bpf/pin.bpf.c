@@ -540,6 +540,59 @@ static __noinline bool pin_slot_take(struct pin_slot *slot,
 }
 
 /*
+ * The crowd census. The window stamp has one roller: the CAS elects it,
+ * and that roller swaps the closing window's qualifier count into
+ * pin_crowd_prev and restarts the count at zero. A task that samples
+ * after the roll adds to the new window, so the two counters are never
+ * torn across a rollover and no lock is needed; a task that samples
+ * before the roll reads the count of the window before last, which is
+ * one window of staleness on a 200ms clock.
+ *
+ * A sample that lands between the CAS and the exchange still increments
+ * pin_crowd_cur, and the exchange carries that value into
+ * pin_crowd_prev: it counts toward the window that just closed, not the
+ * one the roller opened. That keeps the loss to one sample at the
+ * boundary instead of a torn pair.
+ *
+ * The count is per sample, not per task: a task rolls its own window at
+ * most once per TIME_PERIOD, so it lands in a census window once, or
+ * twice only at a boundary both clocks cross together.
+ */
+static u64 pin_crowd_win;
+static u32 pin_crowd_cur;
+static u32 pin_crowd_prev;
+
+/*
+ * The pin's questions to userspace: processes with a thread busy enough
+ * to claim, and the last one userspace found to have a GPU open. Only
+ * that one may claim (pin_account()). A small array keeps parallel
+ * background processes from overwriting a game's request between polls.
+ */
+u32 pin_ask_tgids[BABY_PIN_ASK_NR];
+u32 pin_game_tgid;
+static u32 pin_ask_rr;
+
+static __noinline void pin_ask_record(u32 tgid)
+{
+	u32 i, slot;
+
+	bpf_for(i, 0, BABY_PIN_ASK_NR) {
+		if (READ_ONCE(pin_ask_tgids[i & (BABY_PIN_ASK_NR - 1)]) == tgid)
+			return;
+	}
+	bpf_for(i, 0, BABY_PIN_ASK_NR) {
+		u32 idx = i & (BABY_PIN_ASK_NR - 1);
+
+		if (!READ_ONCE(pin_ask_tgids[idx]) &&
+		    __sync_val_compare_and_swap(&pin_ask_tgids[idx], 0,
+						tgid) == 0)
+			return;
+	}
+	slot = __sync_fetch_and_add(&pin_ask_rr, 1) & (BABY_PIN_ASK_NR - 1);
+	WRITE_ONCE(pin_ask_tgids[slot], tgid);
+}
+
+/*
  * Try to give @p a slot. Slot 0 goes to a task over the promotion bar
  * whose duty has held across the required streak: two windows at the
  * promote bar is 400 ms of sustained 60% duty, so a one-window
@@ -590,7 +643,8 @@ static __noinline void pin_try_promote(struct task_struct *p,
 	if (try0 && pin_slot_take(slot0, p, tctx, now, busy, other))
 		return;
 
-	if (pin_max < 2 || !slot0 || !slot1)
+	if (pin_max < 2 || !slot0 || !slot1 ||
+	    READ_ONCE(pin_crowd_prev) >= BABY_PIN_CROWD_MAX)
 		return;
 
 	{
@@ -606,29 +660,6 @@ static __noinline void pin_try_promote(struct task_struct *p,
 
 	pin_slot_take(slot1, p, tctx, now, busy, other);
 }
-
-/*
- * The crowd census. The window stamp has one roller: the CAS elects it,
- * and that roller swaps the closing window's qualifier count into
- * pin_crowd_prev and restarts the count at zero. A task that samples
- * after the roll adds to the new window, so the two counters are never
- * torn across a rollover and no lock is needed; a task that samples
- * before the roll reads the count of the window before last, which is
- * one window of staleness on a 200ms clock.
- *
- * A sample that lands between the CAS and the exchange still increments
- * pin_crowd_cur, and the exchange carries that value into
- * pin_crowd_prev: it counts toward the window that just closed, not the
- * one the roller opened. That keeps the loss to one sample at the
- * boundary instead of a torn pair.
- *
- * The count is per sample, not per task: a task rolls its own window at
- * most once per TIME_PERIOD, so it lands in a census window once, or
- * twice only at a boundary both clocks cross together.
- */
-static u64 pin_crowd_win;
-static u32 pin_crowd_cur;
-static u32 pin_crowd_prev;
 
 /*
  * Sample a closed 200ms window into the task's duty. Called from the
@@ -724,13 +755,16 @@ __hidden __noinline void pin_account(struct task_struct *p,
 		 * The two release reasons that come from the machine
 		 * rather than from this task: a census window at or above
 		 * the crowd bar, and a machine whose busy share passed
-		 * the release bar while slot 1 was held. Both are read
-		 * before the lock: a slot released on either is released
-		 * through the same clean path as a duty release, and the
-		 * predicates are a sample, so a stale read costs one
-		 * window at most.
+		 * the release bar while the slot was held. Both take only
+		 * slot 1. Slot 0's owner is the game, and a crowded
+		 * machine is where it needs its core the most. Both are
+		 * read before the lock: a slot released on either is
+		 * released through the same clean path as a duty release,
+		 * and the predicates are a sample, so a stale read costs
+		 * one window at most.
 		 */
-		crowded = READ_ONCE(pin_crowd_prev) >= BABY_PIN_CROWD_MAX;
+		crowded = key == 1 &&
+			  READ_ONCE(pin_crowd_prev) >= BABY_PIN_CROWD_MAX;
 		slot1_busy = key == 1 &&
 			     pin_busy_sample(now) > BABY_PIN_BUSY_REL;
 
@@ -764,23 +798,22 @@ __hidden __noinline void pin_account(struct task_struct *p,
 	}
 
 	/*
-	 * A crowded machine refuses a new claim. The census above the bar
-	 * means several tasks are holding the promotion bar across the
-	 * streak, so a core taken for this one starves work that would
-	 * otherwise run: the owners that already hold a slot gave theirs
-	 * back above, and no new slot is handed out until a window closes
-	 * under the bar again.
-	 */
-	if (READ_ONCE(pin_crowd_prev) >= BABY_PIN_CROWD_MAX)
-		return;
-
-	/*
 	 * The first sample of a task carries no history: the raw window
 	 * is its duty, so a thread that spent the window on the CPU
 	 * qualifies at once and one that did not cannot.
+	 *
+	 * A busy thread is as likely a compiler or an encoder as a game,
+	 * and only the game loses frames to a shared core, so the claim
+	 * waits for userspace to find that the process has a GPU open.
 	 */
-	if (duty >= BABY_PIN_PROMOTE0)
-		pin_try_promote(p, tctx, now);
+	if (duty < BABY_PIN_PROMOTE0)
+		return;
+	if (READ_ONCE(pin_game_tgid) != (u32)p->tgid) {
+		if (tctx->pin_streak >= BABY_PIN_STREAK_NEED)
+			pin_ask_record((u32)p->tgid);
+		return;
+	}
+	pin_try_promote(p, tctx, now);
 }
 
 /*
