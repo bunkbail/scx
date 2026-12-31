@@ -732,7 +732,7 @@ __hidden __noinline void pin_account(struct task_struct *p,
 		 */
 		crowded = READ_ONCE(pin_crowd_prev) >= BABY_PIN_CROWD_MAX;
 		slot1_busy = key == 1 &&
-			     READ_ONCE(machine_busy_q10) > BABY_PIN_BUSY_REL;
+			     pin_busy_sample(now) > BABY_PIN_BUSY_REL;
 
 		if (!pin_slot_lock(slot))
 			return;

@@ -567,8 +567,12 @@ void BPF_STRUCT_OPS(baby_enqueue, struct task_struct *p, u64 enq_flags)
 	 * node: the node queue the arrival just joined is served per
 	 * node, and a CPU on another node cannot pull it. Anything else
 	 * keeps the previous CPU, the pin's own paths included.
+	 * SCX_ENQ_LAST needs the kick although the task still reads as
+	 * running: its CPU is on the way to idle, and nothing else would
+	 * bring it back for the task it just queued.
 	 */
-	if (!is_running && !__COMPAT_is_enq_cpu_selected(enq_flags)) {
+	if ((!is_running || (enq_flags & SCX_ENQ_LAST)) &&
+	    !__COMPAT_is_enq_cpu_selected(enq_flags)) {
 		s32 kcpu = prev_cpu;
 
 		if (plain && game_pin && READ_ONCE(pin_shield_n) &&
@@ -860,12 +864,17 @@ void BPF_STRUCT_OPS(baby_running, struct task_struct *p)
  * is defined, so zero it here; only then does the task re-enter
  * through enqueue, where the mark is consumed.
  */
-bool BPF_STRUCT_OPS(baby_yield, struct task_struct *p)
+bool BPF_STRUCT_OPS(baby_yield, struct task_struct *p, struct task_struct *to)
 {
 	struct task_ctx *tctx = try_lookup_task_ctx(p);
 	s32 cpu, node;
 
-	if (!tctx)
+	/*
+	 * yield_to() asks for the CPU to go to @to, and a true return
+	 * promises that. Nothing here can hand it over, so decline and let
+	 * the caller try its next candidate.
+	 */
+	if (!tctx || to)
 		return false;
 
 	cpu = scx_bpf_task_cpu(p);

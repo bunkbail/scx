@@ -99,7 +99,9 @@ __hidden s32 pick_idle_cpu(struct task_struct *p, s32 prev_cpu,
  * Moving off the warm CPU pays only when a wholly idle core is
  * available: with every core occupied, the wake would land on another
  * half core and lose both the warm seat and the fast-path preempt. The
- * idle SMT mask answers both questions at once.
+ * idle SMT mask answers both questions at once. A core the game pin
+ * holds is idle between two frames but takes no other task, so it does
+ * not count as available.
  *
  * Platforms without SMT, and CPUs whose topology is not published, have
  * no sibling and report false.
@@ -123,6 +125,14 @@ __hidden bool cpu_smt_shared(s32 cpu)
 		if (idle_smt)
 			scx_bpf_put_cpumask(idle_smt);
 		return false;
+	}
+	if (plain && game_pin && READ_ONCE(pin_shield_n)) {
+		struct bpf_cpumask *mask = pin_worker_cpumask;
+
+		if (mask && !bpf_cpumask_intersects(idle_smt, cast_mask(mask))) {
+			scx_bpf_put_cpumask(idle_smt);
+			return false;
+		}
 	}
 	scx_bpf_put_cpumask(idle_smt);
 
