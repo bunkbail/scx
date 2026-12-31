@@ -354,7 +354,8 @@ struct Opts {
 
     /// Credit window for --plain-vtime, in microseconds: a waking task
     /// may sort ahead by at most this much virtual time per unit of
-    /// wake frequency. 20 ms is cosmos's slice_lag.
+    /// wake frequency, and by one second in all, less the longer the queue
+    /// is. 20 ms is cosmos's slice_lag.
     #[clap(long, default_value = "20000")]
     vtime_lag_us: u64,
 

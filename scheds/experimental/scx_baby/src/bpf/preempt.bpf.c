@@ -149,6 +149,13 @@ tick_saturation_gate(struct task_struct *p, struct task_ctx *tctx, u64 now)
 							scale_by_task_weight_inverse(p,
 										     used);
 
+						/*
+						 * The requeue limits the lead,
+						 * so compare the key the
+						 * resident would really get.
+						 */
+						curr_vt = vtime_limit_lead(node, curr_vt);
+
 						if ((s64)(head->scx.dsq_vtime -
 							  curr_vt) >= 0)
 							head = NULL;

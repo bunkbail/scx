@@ -65,6 +65,26 @@ const volatile u32 pin_max = 2;
 #define BABY_YIELD_VT_MAX_SLICES	8ULL
 
 /*
+ * How far a task's virtual time may stray from its node's clock. The
+ * node queue is served in key order and nothing else ages a waiter, so
+ * the width of this window times the runnable tasks per CPU is the
+ * longest wait the queue can impose, and it has to stay well inside the
+ * kernel's stall timeout.
+ *
+ * Ahead: forty milliseconds for every weight. A narrower window lets a
+ * long runner back in too soon after its run and costs the threads that
+ * wake often their place before it.
+ * Behind: the wake credit grows with the weight and the wake rate, and
+ * unbounded it would let a group of frequent wakers that turn busy
+ * together hold the queue for seconds. A fixed bound small enough for a
+ * large group takes the credit from a few threads that earn it, so one
+ * second is shared out by how many tasks the queue holds for each CPU
+ * (vtime_encode()).
+ */
+#define BABY_VTIME_LEAD_MAX_NS		(40ULL * NSEC_PER_MSEC)
+#define BABY_VTIME_CREDIT_MAX_NS	(1000ULL * NSEC_PER_MSEC)
+
+/*
  * Big and little CPU sets, published by userspace at startup. They drive
  * the hybrid compaction below; both stay empty on a single-tier machine,
  * which disables every hybrid path.
@@ -218,15 +238,37 @@ static int init_cpumask(struct bpf_cpumask **cpumask)
 }
 
 /*
+ * Limit @vtime to the lead a task may hold over its node's clock.
+ *
+ * A task renewed in place is charged for the whole run when it finally
+ * stops, but the node clock did not move while nothing was queued. The
+ * time it ran unopposed took nothing from anyone, so left whole the
+ * charge would hold the task behind every later arrival for as long as
+ * they take to run the same amount. The limit also absorbs the gap
+ * between two node clocks when a task changes node.
+ */
+__hidden u64 vtime_limit_lead(s32 node, u64 vtime)
+{
+	u64 vmax = READ_ONCE(
+		node_vtime_now[(u32)node & (BABY_NODE_CLOCK_NR - 1)]);
+
+	return MIN(vtime, vmax + BABY_VTIME_LEAD_MAX_NS);
+}
+
+/*
  * Encode the virtual-time key of a task for its node's queue
  * (--plain-vtime): cosmos's task_dl(), with the clock kept per node.
- * The lift only ever raises the key, so a wake cannot buy back runtime
- * the task has already been charged for.
+ * The key is held inside a window around the node clock: the lift
+ * bounds the credit a wake can claim, vtime_limit_lead() the debt a
+ * long run can leave. @queued is the depth of that queue. The credit
+ * shrinks as it grows, and since every requeue comes through here, a
+ * group that turns busy together loses the credit it slept for.
  */
 __hidden u64 vtime_encode(const struct task_struct *p, struct task_ctx *tctx,
-			  s32 node)
+			  s32 node, u64 queued)
 {
 	u64 lag_scale = MAX(tctx->wakeup_freq, 1);
+	u64 cpus = MAX(nr_cpu_ids / MAX(nr_node_ids, 1), 1);
 	u64 vsleep_max, vtime_now, vmin;
 
 	if (lag_scale > BABY_VTIME_WAKE_FREQ_MAX)
@@ -244,10 +286,14 @@ __hidden u64 vtime_encode(const struct task_struct *p, struct task_ctx *tctx,
 		tctx->vtime = vtime_now;
 
 	vsleep_max = scale_by_task_weight(p, vtime_lag_ns * lag_scale);
+	vsleep_max = MIN(vsleep_max, BABY_VTIME_CREDIT_MAX_NS * cpus /
+					     (cpus + queued));
 	vmin = vtime_now > vsleep_max ? vtime_now - vsleep_max : 0;
 
 	if (tctx->vtime < vmin)
 		tctx->vtime = vmin;
+
+	tctx->vtime = vtime_limit_lead(node, tctx->vtime);
 
 	return tctx->vtime;
 }
@@ -519,7 +565,8 @@ void BPF_STRUCT_OPS(baby_enqueue, struct task_struct *p, u64 enq_flags)
 		 */
 		if (plain) {
 			u64 key = plain_vtime ?
-				vtime_encode(p, tctx, node) : tctx->deadline;
+				vtime_encode(p, tctx, node, bulk_backlog) :
+				tctx->deadline;
 
 			scx_bpf_dsq_insert_vtime(p, dsq, task_slice(tctx),
 						 key, enq_flags);
@@ -694,11 +741,23 @@ void BPF_STRUCT_OPS(baby_stopping, struct task_struct *p, bool runnable)
 	/*
 	 * --plain-vtime: charge this run's runtime to the task's virtual
 	 * time, inversely scaled by its weight (cosmos ops.stopping()).
+	 * Seed a zero vtime from the node clock first: tasks already
+	 * running at attach, and the pin owner itself (skipped in
+	 * ops.running()), would otherwise accumulate from zero and claim
+	 * the full wake credit on their next enqueue.
 	 */
 	if (plain_vtime) {
 		u64 used = tctx->run_start_ns && now > tctx->run_start_ns ?
 			   now - tctx->run_start_ns : 0;
 
+		if (!tctx->vtime) {
+			s32 node = __COMPAT_scx_bpf_cpu_node(
+				scx_bpf_task_cpu(p));
+
+			tctx->vtime = READ_ONCE(
+				node_vtime_now[(u32)node &
+					       (BABY_NODE_CLOCK_NR - 1)]);
+		}
 		used = MIN(used, BABY_VTIME_CHARGE_MAX_NS);
 		tctx->vtime += scale_by_task_weight_inverse(p, used);
 	}
@@ -831,13 +890,31 @@ void BPF_STRUCT_OPS(baby_running, struct task_struct *p)
 	/*
 	 * --plain-vtime: this node's clock follows the virtual time of
 	 * the task it just dispatched, monotonically (cosmos does the
-	 * same at the head of its dispatch).
+	 * same at the head of its dispatch). A pin's owner is left out: it
+	 * holds its core outside the queue order, so its runtime says
+	 * nothing about how far the queue has come.
 	 */
-	if (plain_vtime) {
+	if (plain_vtime &&
+	    !(game_pin && READ_ONCE(pin_shield_n) &&
+	      pin_owns_cpu(scx_bpf_task_cpu(p), p))) {
 		s32 node = __COMPAT_scx_bpf_cpu_node(scx_bpf_task_cpu(p));
 		u32 nidx = (u32)node & (BABY_NODE_CLOCK_NR - 1);
 		u64 nvt = READ_ONCE(node_vtime_now[nidx]);
 		u64 nvt2;
+
+		/*
+		 * A task placed straight on a CPU has not been through
+		 * vtime_encode(). Start a new one at the node clock here
+		 * too, or its first charge would count up from zero and
+		 * leave it with the full wake credit. Limit the lead of
+		 * the rest: published whole, the charge of one long run
+		 * would jump the clock and drop every waiter to its credit
+		 * floor, which lies deeper for the heavier weights and
+		 * lets them run ahead of the others.
+		 */
+		if (!tctx->vtime)
+			tctx->vtime = nvt;
+		tctx->vtime = vtime_limit_lead(node, tctx->vtime);
 
 		/*
 		 * Raise the node clock with a two-step CAS max rather than a

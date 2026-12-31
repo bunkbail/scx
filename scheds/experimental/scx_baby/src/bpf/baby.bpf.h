@@ -404,8 +404,9 @@ struct task_ctx {
 };
 
 /* Virtual-time key encoding for --plain-vtime (main.bpf.c). */
+__hidden u64 vtime_limit_lead(s32 node, u64 vtime);
 __hidden u64 vtime_encode(const struct task_struct *p, struct task_ctx *tctx,
-			  s32 node);
+			  s32 node, u64 queued);
 
 /*
  * Roll the 200ms burst window to the window @now falls in. A task that
