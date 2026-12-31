@@ -55,6 +55,13 @@ const volatile bool game_pin;
 const volatile u64 pin_grace_ns = 20000000ULL;
 const volatile u32 pin_max = 2;
 
+/*
+ * Game mode for the default profile (baby.bpf.h), and the slice it runs
+ * on.
+ */
+const volatile bool game_auto;
+const volatile u64 game_slice_ns = 800000ULL;
+
 /* cosmos's MAX_WAKEUP_FREQ cap on the credit multiplier. */
 #define BABY_VTIME_WAKE_FREQ_MAX	1024
 
@@ -191,6 +198,7 @@ static u64 node_vtime_now[BABY_NODE_CLOCK_NR];
 u64 seat_service_at[2][BABY_MAX_CPUS];
 u64 node_service_at[2][BABY_NODE_CLOCK_NR];
 u8 seat_used[2][BABY_MAX_CPUS];
+u8 game_dsq_used[BABY_NODE_CLOCK_NR];
 u64 seat_pending[2][BABY_MAX_CPUS];
 u64 node_pending[2][BABY_NODE_CLOCK_NR];
 
@@ -320,6 +328,14 @@ static __always_inline bool
 enqueue_wake_preempt(struct task_struct *p, struct task_ctx *tctx, s32 prev_cpu,
 		     s32 node, u64 enq_flags, u64 now)
 {
+	/*
+	 * Game mode skips enqueue-side wake preemption (matching plain),
+	 * and no pinned resident is cut.
+	 */
+	if (game_pin && READ_ONCE(pin_shield_n) &&
+	    (game_auto || is_cpu_shielded(prev_cpu, now)))
+		return false;
+
 	if ((plain_wake || !plain) && (enq_flags & SCX_ENQ_WAKEUP) &&
 	    bpf_cpumask_test_cpu(prev_cpu, p->cpus_ptr) &&
 	    (plain_wake ? !scx_bpf_dsq_nr_queued(node) :
@@ -379,6 +395,14 @@ void BPF_STRUCT_OPS(baby_enqueue, struct task_struct *p, u64 enq_flags)
 	s32 node = __COMPAT_scx_bpf_cpu_node(prev_cpu);
 	bool is_running = scx_bpf_task_running(p);
 	u64 bulk_backlog, fl_backlog, slice, now = bpf_ktime_get_ns();
+	/*
+	 * One reading of the mode for the whole placement: a claim or a
+	 * release in between must not key one queue on the other's clock.
+	 */
+	bool game = game_mode();
+	bool one_queue = plain || game;
+	bool vtime_keyed = plain_vtime || game;
+	u64 bulk_dsq = game ? game_node2dsq(node) : (u64)node;
 
 	if (!tctx) {
 		/*
@@ -407,7 +431,7 @@ void BPF_STRUCT_OPS(baby_enqueue, struct task_struct *p, u64 enq_flags)
 	 * a bulk backlog must not open a fast-lane seat. The probe cannot
 	 * run inside an RCU read-side section; enqueue is outside one.
 	 */
-	bulk_backlog = scx_bpf_dsq_nr_queued(node);
+	bulk_backlog = scx_bpf_dsq_nr_queued(bulk_dsq);
 	fl_backlog = scx_bpf_dsq_nr_queued(fl_node2dsq(node));
 
 	/*
@@ -428,7 +452,7 @@ void BPF_STRUCT_OPS(baby_enqueue, struct task_struct *p, u64 enq_flags)
 		 * task queued in its lane in this round. A fixed two-slice
 		 * push skipped at most two of them.
 		 */
-		u64 lane_backlog = (!plain && is_lat_cri(tctx)) ?
+		u64 lane_backlog = (!one_queue && is_lat_cri(tctx)) ?
 				   fl_backlog : bulk_backlog;
 
 		tctx->deadline = now + (lane_backlog + 1) * deadline_ns;
@@ -437,7 +461,7 @@ void BPF_STRUCT_OPS(baby_enqueue, struct task_struct *p, u64 enq_flags)
 		 * node clock, capped at eight weighted slices so repeated
 		 * yields cannot compound and the value is never lowered.
 		 */
-		if (plain_vtime) {
+		if (vtime_keyed) {
 			u32 nidx = (u32)node & (BABY_NODE_CLOCK_NR - 1);
 			u64 nvt = READ_ONCE(node_vtime_now[nidx]);
 			u64 push = scale_by_task_weight_inverse(p,
@@ -502,9 +526,9 @@ void BPF_STRUCT_OPS(baby_enqueue, struct task_struct *p, u64 enq_flags)
 	 * the shield. Both tests are gated on a shield existing, so a
 	 * run with the flag but no claim pays neither.
 	 */
-	if (plain && game_pin && READ_ONCE(pin_shield_n) &&
+	if (game_pin && READ_ONCE(pin_shield_n) &&
 	    (pin_enqueue_pinned(p, tctx, enq_flags, now) ||
-	     pin_stranded_enqueue(p, enq_flags, now)))
+	     pin_stranded_enqueue(p, tctx, enq_flags, now)))
 		return;
 
 	/*
@@ -530,7 +554,7 @@ void BPF_STRUCT_OPS(baby_enqueue, struct task_struct *p, u64 enq_flags)
 		 * Warm seat, gated on oversubscription (see balance.bpf.c).
 		 * Plain mode has no seats.
 		 */
-		if (!plain &&
+		if (!one_queue &&
 		    balance_try_warm_seat(p, tctx, enq_flags, bulk_backlog,
 					  fl_backlog, now))
 			return;
@@ -553,9 +577,9 @@ void BPF_STRUCT_OPS(baby_enqueue, struct task_struct *p, u64 enq_flags)
 	 * task_slice().
 	 */
 	{
-		bool lat = !plain && is_lat_cri(tctx);
+		bool lat = !one_queue && is_lat_cri(tctx);
 		u64 lane_backlog = lat ? fl_backlog : bulk_backlog;
-		u64 dsq = lat ? fl_node2dsq(node) : (u64)node;
+		u64 dsq = lat ? fl_node2dsq(node) : bulk_dsq;
 
 		/*
 		 * Plain mode is the minimal EDF baseline: one shared
@@ -563,13 +587,17 @@ void BPF_STRUCT_OPS(baby_enqueue, struct task_struct *p, u64 enq_flags)
 		 * and no arrival tag. The tag and the rescue clock serve
 		 * the lanes and the seats, which plain mode does not have.
 		 */
-		if (plain) {
-			u64 key = plain_vtime ?
+		if (one_queue) {
+			u64 key = vtime_keyed ?
 				vtime_encode(p, tctx, node, bulk_backlog) :
 				tctx->deadline;
 
 			scx_bpf_dsq_insert_vtime(p, dsq, task_slice(tctx),
 						 key, enq_flags);
+			if (game)
+				WRITE_ONCE(game_dsq_used[(u32)node &
+							 (BABY_NODE_CLOCK_NR - 1)],
+					   1);
 			stamp_wait(tctx, now, lane_backlog, true);
 		} else {
 			/*
@@ -614,6 +642,7 @@ void BPF_STRUCT_OPS(baby_enqueue, struct task_struct *p, u64 enq_flags)
 	 * node: the node queue the arrival just joined is served per
 	 * node, and a CPU on another node cannot pull it. Anything else
 	 * keeps the previous CPU, the pin's own paths included.
+	 *
 	 * SCX_ENQ_LAST needs the kick although the task still reads as
 	 * running: its CPU is on the way to idle, and nothing else would
 	 * bring it back for the task it just queued.
@@ -622,7 +651,7 @@ void BPF_STRUCT_OPS(baby_enqueue, struct task_struct *p, u64 enq_flags)
 	    !__COMPAT_is_enq_cpu_selected(enq_flags)) {
 		s32 kcpu = prev_cpu;
 
-		if (plain && game_pin && READ_ONCE(pin_shield_n) &&
+		if (game_pin && READ_ONCE(pin_shield_n) &&
 		    is_cpu_shielded(prev_cpu, now) &&
 		    !pin_wholly_shielded(p)) {
 			kcpu = pin_next_unshielded(p, prev_cpu, now);
@@ -683,7 +712,7 @@ void BPF_STRUCT_OPS(baby_stopping, struct task_struct *p, bool runnable)
 	last_cpu = (tctx && tctx->last_cpu >= 0) ? tctx->last_cpu :
 						  scx_bpf_task_cpu(p);
 	now = bpf_ktime_get_ns();
-	if (plain && game_pin && READ_ONCE(pin_shield_n))
+	if (game_pin && READ_ONCE(pin_shield_n))
 		pin_stopping_stamp(p, now);
 	{
 		u32 idx = (u32)last_cpu & (BABY_MAX_CPUS - 1);
@@ -742,11 +771,12 @@ void BPF_STRUCT_OPS(baby_stopping, struct task_struct *p, bool runnable)
 	 * --plain-vtime: charge this run's runtime to the task's virtual
 	 * time, inversely scaled by its weight (cosmos ops.stopping()).
 	 * Seed a zero vtime from the node clock first: tasks already
-	 * running at attach, and the pin owner itself (skipped in
-	 * ops.running()), would otherwise accumulate from zero and claim
-	 * the full wake credit on their next enqueue.
+	 * running when game mode turns on or at attach, and the pin
+	 * owner itself (skipped in ops.running()), would otherwise
+	 * accumulate from zero and claim the full wake credit on their
+	 * next enqueue.
 	 */
-	if (plain_vtime) {
+	if (plain_vtime || game_mode()) {
 		u64 used = tctx->run_start_ns && now > tctx->run_start_ns ?
 			   now - tctx->run_start_ns : 0;
 
@@ -825,7 +855,8 @@ void BPF_STRUCT_OPS(baby_running, struct task_struct *p)
 
 		cpu_state[cpu_idx].running_at = now;
 		cpu_state[cpu_idx].running = true;
-		cpu_state[cpu_idx].is_lat = !plain && tctx && is_lat_cri(tctx);
+		cpu_state[cpu_idx].is_lat = !plain && !game_mode() &&
+					    tctx && is_lat_cri(tctx);
 		if (!cpu_state[cpu_idx].is_lat)
 			cpu_state[cpu_idx].bulk_at = now;
 		/*
@@ -894,7 +925,7 @@ void BPF_STRUCT_OPS(baby_running, struct task_struct *p)
 	 * holds its core outside the queue order, so its runtime says
 	 * nothing about how far the queue has come.
 	 */
-	if (plain_vtime &&
+	if ((plain_vtime || game_mode()) &&
 	    !(game_pin && READ_ONCE(pin_shield_n) &&
 	      pin_owns_cpu(scx_bpf_task_cpu(p), p))) {
 		s32 node = __COMPAT_scx_bpf_cpu_node(scx_bpf_task_cpu(p));
@@ -957,8 +988,7 @@ bool BPF_STRUCT_OPS(baby_yield, struct task_struct *p, struct task_struct *to)
 	cpu = scx_bpf_task_cpu(p);
 	node = __COMPAT_scx_bpf_cpu_node(cpu);
 
-	if (plain && game_pin && READ_ONCE(pin_shield_n) &&
-	    pin_owns_cpu(cpu, p))
+	if (game_pin && READ_ONCE(pin_shield_n) && pin_owns_cpu(cpu, p))
 		return false;
 
 	{
@@ -970,10 +1000,12 @@ bool BPF_STRUCT_OPS(baby_yield, struct task_struct *p, struct task_struct *to)
 			    dsq_peek_allowed(fl_cpu2dsq(cpu), cpu);
 
 		if (!seat &&
-		    ((plain && game_pin && READ_ONCE(pin_shield_n) &&
+		    ((game_pin && READ_ONCE(pin_shield_n) &&
 		      is_cpu_shielded(cpu, bpf_ktime_get_ns())) ||
 		     (!dsq_peek_allowed(node, cpu) &&
-		      !dsq_peek_allowed(fl_node2dsq(node), cpu))))
+		      !dsq_peek_allowed(fl_node2dsq(node), cpu) &&
+		      !(game_auto &&
+			dsq_peek_allowed(game_node2dsq(node), cpu)))))
 			return false;
 	}
 
@@ -1184,6 +1216,16 @@ s32 BPF_STRUCT_OPS_SLEEPABLE(baby_init)
 		if (err) {
 			scx_bpf_error("failed to create DSQ %llu: %d",
 				      fl_node2dsq(node), err);
+			return err;
+		}
+
+		if (!game_auto)
+			continue;
+
+		err = scx_bpf_create_dsq(game_node2dsq(node), node);
+		if (err) {
+			scx_bpf_error("failed to create DSQ %llu: %d",
+				      game_node2dsq(node), err);
 			return err;
 		}
 	}

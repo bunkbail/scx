@@ -28,7 +28,7 @@ __hidden __noinline s32 select_cpu_no_lp(struct task_struct *p, s32 prev_cpu,
 	 * task-affinity fallback below stays out of this branch for the
 	 * same reason - it can return a shielded CPU just as well.
 	 */
-	if (plain && game_pin && READ_ONCE(pin_shield_n)) {
+	if (game_pin && READ_ONCE(pin_shield_n)) {
 		mask = pin_worker_cpumask;
 		if (mask && !bpf_cpumask_empty(cast_mask(mask)))
 			cpu = scx_bpf_select_cpu_and(p, prev_cpu, wake_flags,
@@ -77,7 +77,7 @@ __hidden s32 pick_idle_cpu(struct task_struct *p, s32 prev_cpu,
 		 * onto it. Leave *is_idle false and let ops.enqueue()
 		 * place the task.
 		 */
-		if (plain && game_pin && READ_ONCE(pin_shield_n))
+		if (game_pin && READ_ONCE(pin_shield_n))
 			return -1;
 		return any_allowed_cpu(p, prev_cpu);
 	}
@@ -126,7 +126,7 @@ __hidden bool cpu_smt_shared(s32 cpu)
 			scx_bpf_put_cpumask(idle_smt);
 		return false;
 	}
-	if (plain && game_pin && READ_ONCE(pin_shield_n)) {
+	if (game_pin && READ_ONCE(pin_shield_n)) {
 		struct bpf_cpumask *mask = pin_worker_cpumask;
 
 		if (mask && !bpf_cpumask_intersects(idle_smt, cast_mask(mask))) {

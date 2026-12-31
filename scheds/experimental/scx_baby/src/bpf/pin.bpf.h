@@ -14,10 +14,10 @@
 #endif
 
 /*
- * Game pin: the plain virtual-time queue with one or two SMT pairs
- * held for the busiest threads of the game process. --game and
- * --profile gaming arm it by default, and --no-game-pin clears it
- * again. It exists only on top of the plain virtual-time queue;
+ * Game pin: the virtual-time queue with one or two SMT pairs reserved
+ * for the busiest threads of one process. --game and --profile gaming
+ * run that queue all the time; the default profile runs it only while a
+ * slot is held (game_auto, baby.bpf.h). --no-game-pin clears both:
  * userspace clears game_pin when the run does not select it, and every
  * branch below it is pruned by the verifier otherwise. The pin's
  * rodata knobs publish zero when it is off.
@@ -173,8 +173,8 @@ __hidden s32 pin_next_unshielded(struct task_struct *p, s32 prev_cpu, u64 now);
 __hidden bool pin_owns_cpu(s32 cpu, const struct task_struct *p);
 __hidden bool is_cpu_shielded(s32 cpu, u64 now);
 __hidden bool pin_wholly_shielded(const struct task_struct *p);
-__hidden bool pin_stranded_enqueue(struct task_struct *p, u64 enq_flags,
-				   u64 now);
+__hidden bool pin_stranded_enqueue(struct task_struct *p, struct task_ctx *tctx,
+				   u64 enq_flags, u64 now);
 __hidden bool pin_release_stale(u64 now);
 __hidden bool pin_slot_live(void);
 

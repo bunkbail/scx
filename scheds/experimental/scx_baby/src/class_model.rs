@@ -388,7 +388,7 @@ fn wakeless_demotion_is_off_outside_the_guard() {
         let mut argv = vec!["scx_baby"];
         argv.extend_from_slice(args);
 
-        let mode = Mode::from_opts(&Opts::try_parse_from(&argv).unwrap());
+        let mode = Mode::from_opts(&Opts::try_parse_from(&argv).unwrap(), false);
 
         assert_eq!(
             wakeless_peak(!mode.plain, 12, &[3_000_000_000]),

@@ -36,7 +36,11 @@ its lane.
 ### Profiles
 
 The scheduler runs one of two profiles. The default is the placement
-described here, on the 1180us slice. The gaming profile (`--profile
+described here, on the 1180us slice. On a machine whose cores are SMT
+pairs of one tier it also watches for a game: while a busy frame thread
+holds the game pin, the default profile runs the gaming queue, and it goes
+back to the lanes when the pin is released (see [Game pin](#game-pin)).
+The gaming profile (`--profile
 gaming`, or `--game`) runs the plain virtual-time queue on an 800us slice
 (`--plain-vtime -d 800`): no warm seats and no fast lane, one shared
 queue per node ordered by weighted runtime, with a wake-frequency bounded
@@ -244,11 +248,27 @@ fourfold slice in `task_slice()`.
 
 ### Game pin
 
-The gaming profile arms an SMT-pair pin: the two busiest threads of one
-process each keep a physical core to themselves, with the SMT sibling
-shielded from every other task. It is a plain-virtual-time overlay, so it
-exists only when the gaming queue is selected, and `--no-game-pin` turns
-it off.
+The SMT-pair pin gives the two busiest threads of one process a physical
+core each, with the SMT sibling shielded from every other task. It runs on
+the plain virtual-time queue, and `--no-game-pin` turns it off.
+
+The gaming profile runs that queue all the time. The default profile runs
+it in game mode, which lasts for as long as a thread holds a slot. A game's
+helper threads are best served in order by whichever CPU frees up first,
+and the seats and lanes trade that order for warmth and wake latency. Each
+mode has its own node queues, because the lanes order by deadline and the
+gaming queue by virtual time. Work queued before a switch is served first
+after it.
+
+Game mode arms itself on a machine with at least four cores where every
+core is an SMT pair and there is one core tier. `--game-pin` arms it
+anywhere else.
+
+A slot goes only to a process that has a GPU open: a compiler is as busy as
+a frame thread and a video encoder wakes as often, and neither should get a
+core to itself. The default profile also wants the thread to be
+latency-critical. On a crowded machine, where four or more tasks keep a core
+busy, the second slot is given up and the first one stays with the game.
 
 A slot is claimed by duty, a task's core share in q10. Both slots need a
 duty of 665 and two consecutive windows at 615 or more; the second also
@@ -380,9 +400,10 @@ policy.
   for scheduler comparisons; `--plain-vtime` is what `gaming` selects, and
   `--game` is the supported way to run it.
 - `--game-pin`, `--no-game-pin`, `--pin-grace-us <US>`,
-  `--pin-max <1|2>`: the SMT-pair pin. `gaming` arms it, and
-  `--game-pin` arms it on a bare `--plain-vtime` run; `--no-game-pin`
-  clears it, and the two conflict. The grace window defaults to 20000us
+  `--pin-max <1|2>`: the SMT-pair pin. `gaming` arms it, and so does the
+  default profile on a single-tier SMT machine. `--game-pin` arms it on
+  other machines and on a bare `--plain-vtime` run; `--no-game-pin` clears
+  it everywhere, and the two conflict. The grace window defaults to 20000us
   and `--pin-max` to 2 slots. The two knobs are inert unless the pin
   resolves on.
 - `--stats <SECS>`: enable the stats report and run normally.
@@ -420,6 +441,7 @@ The binary lands in `target/release/scx_baby`.
 scx_baby                  # run with defaults
 scx_baby --game           # gaming profile: latency over throughput
 scx_baby --game --no-game-pin  # gaming queue, without the SMT-pair pin
+scx_baby --no-game-pin    # default profile that never enters game mode
 scx_baby -d 500           # 500us deadline and base slice
 scx_baby --stats 1        # print scheduling statistics every second
 ```

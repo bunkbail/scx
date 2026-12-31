@@ -54,6 +54,7 @@ extern u64 node_service_at[2][BABY_NODE_CLOCK_NR];
  * which costs that arrival one missed probe, never a stranded task.
  */
 extern u8 seat_used[2][BABY_MAX_CPUS];
+extern u8 game_dsq_used[BABY_NODE_CLOCK_NR];
 
 /*
  * Wall-clock time of the newest warm-seat insertion, written by the

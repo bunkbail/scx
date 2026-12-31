@@ -62,7 +62,7 @@ tick_charge_fast_lane(struct task_struct *p, struct task_ctx *tctx, u64 now)
 	 * charge point, so the stop that follows charges only the
 	 * remainder.
 	 */
-	if (!plain && is_lat_cri(tctx)) {
+	if (!plain && !game_mode() && is_lat_cri(tctx)) {
 		s32 cpu = scx_bpf_task_cpu(p);
 		u32 idx = (u32)cpu & (BABY_MAX_CPUS - 1);
 
@@ -97,16 +97,18 @@ tick_saturation_gate(struct task_struct *p, struct task_ctx *tctx, u64 now)
 		s32 cpu = scx_bpf_task_cpu(p);
 		u32 idx = (u32)cpu & (BABY_MAX_CPUS - 1);
 		u64 ran_at = cpu_state[idx].running_at;
+		bool game = game_mode();
+		bool one_queue = plain_1x || game;
 
 		if ((s64)(now - ran_at) >= (s64)BABY_TICK_PREEMPT_PROTECT_NS) {
 			s32 node = __COMPAT_scx_bpf_cpu_node(cpu);
 			bool cri = false;
 			bool warm = false;
 
-			if (plain_1x &&
+			if (one_queue &&
 			    scx_bpf_dsq_nr_queued(SCX_DSQ_LOCAL_ON | cpu)) {
 				cri = true;
-			} else if (!plain_1x &&
+			} else if (!one_queue &&
 				   scx_bpf_dsq_nr_queued(fl_cpu2dsq(cpu))) {
 				cri = true;
 				warm = true;
@@ -124,6 +126,7 @@ tick_saturation_gate(struct task_struct *p, struct task_ctx *tctx, u64 now)
 					 */
 					struct task_struct *head =
 						dsq_peek_allowed(
+							game ? game_node2dsq(node) :
 							plain_1x ? (u64)node :
 							fl_node2dsq(node), cpu);
 
@@ -139,7 +142,7 @@ tick_saturation_gate(struct task_struct *p, struct task_ctx *tctx, u64 now)
 					 * resident would hand the CPU
 					 * to work that is not ahead.
 					 */
-					if (plain_vtime && head &&
+					if ((plain_vtime || game) && head &&
 					    tctx->vtime) {
 						u64 used = tctx->run_start_ns &&
 							   now > tctx->run_start_ns ?
@@ -407,7 +410,7 @@ s32 BPF_STRUCT_OPS(baby_select_cpu, struct task_struct *p,
 	 * statically false on a single-tier machine and disengage before
 	 * saturation.
 	 */
-	if (!plain && tctx && nr_little_cpus && nr_big_cpus &&
+	if (!plain && !game_mode() && tctx && nr_little_cpus && nr_big_cpus &&
 	    nrr <= nr_little_cpus + 2) {
 		bool big_pin = is_heavy_proven(tctx) && !is_foreground(tctx);
 
@@ -479,7 +482,7 @@ s32 BPF_STRUCT_OPS(baby_select_cpu, struct task_struct *p,
 	 * The miss reasons are left to the gate below; this block only
 	 * returns where it has already placed the task.
 	 */
-	if (!plain && tctx && is_lat_cri(tctx) &&
+	if (!plain && !game_mode() && tctx && is_lat_cri(tctx) &&
 	    bpf_cpumask_test_cpu(prev_cpu, p->cpus_ptr) &&
 	    !cpu_smt_shared(prev_cpu)) {
 		u32 pidx = (u32)prev_cpu & (BABY_MAX_CPUS - 1);
@@ -555,7 +558,7 @@ s32 BPF_STRUCT_OPS(baby_select_cpu, struct task_struct *p,
 	 * pick; otherwise the depth-0 wake preempt below still applies,
 	 * on the unshielded warm seat or the nearest allowed CPU.
 	 */
-	if (plain && game_pin && READ_ONCE(pin_shield_n)) {
+	if (game_pin && READ_ONCE(pin_shield_n)) {
 		cpu = pin_select_cpu_and(p, prev_cpu, wake_flags);
 		if (cpu >= 0)
 			return cpu;

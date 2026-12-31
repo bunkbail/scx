@@ -47,7 +47,8 @@ enum consts {
 	 *   [0 .. BABY_FL_NODE_DSQ_BASE)          : bulk per-node DSQs
 	 *   [BABY_FL_NODE_DSQ_BASE .. BABY_CPU_DSQ_BASE) : FL per-node DSQs
 	 *   [BABY_CPU_DSQ_BASE .. BABY_FL_CPU_DSQ_BASE)  : bulk per-CPU warm seats
-	 *   [BABY_FL_CPU_DSQ_BASE .. )            : FL per-CPU warm seats
+	 *   [BABY_FL_CPU_DSQ_BASE .. BABY_GAME_NODE_DSQ_BASE) : FL per-CPU warm seats
+	 *   [BABY_GAME_NODE_DSQ_BASE .. )         : game-mode per-node DSQs
 	 *
 	 * The node id ranges bound the id spaces: a machine with more node
 	 * ids than the gap between the bases would alias a fast-lane node
@@ -57,6 +58,7 @@ enum consts {
 	BABY_FL_NODE_DSQ_BASE = 50,
 	BABY_CPU_DSQ_BASE = 100,
 	BABY_FL_CPU_DSQ_BASE = 300,
+	BABY_GAME_NODE_DSQ_BASE = 500,
 
 	BABY_MAX_CPUS = 128,
 	BABY_MAX_NODES = (BABY_CPU_DSQ_BASE - BABY_FL_NODE_DSQ_BASE),

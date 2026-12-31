@@ -522,9 +522,15 @@ static __noinline bool pin_slot_take(struct pin_slot *slot,
 	 * re-enqueue runs every arrival through ops.enqueue() again,
 	 * where the park catches it.
 	 */
-	if (__COMPAT_has_generic_reenq())
-		scx_bpf_dsq_reenq___compat(
-			(u64)__COMPAT_scx_bpf_cpu_node(home), 0);
+	if (__COMPAT_has_generic_reenq()) {
+		s32 node = __COMPAT_scx_bpf_cpu_node(home);
+
+		scx_bpf_dsq_reenq___compat((u64)node, 0);
+		if (game_auto) {
+			scx_bpf_dsq_reenq___compat(fl_node2dsq(node), 0);
+			scx_bpf_dsq_reenq___compat(game_node2dsq(node), 0);
+		}
+	}
 
 	/*
 	 * An idle CPU does not call dispatch() until something wakes it,
@@ -804,9 +810,11 @@ __hidden __noinline void pin_account(struct task_struct *p,
 	 *
 	 * A busy thread is as likely a compiler or an encoder as a game,
 	 * and only the game loses frames to a shared core, so the claim
-	 * waits for userspace to find that the process has a GPU open.
+	 * waits for userspace to find that the process has a GPU open. The
+	 * default profile, which was not told that there is a game, also
+	 * wants the thread to wake like a frame thread.
 	 */
-	if (duty < BABY_PIN_PROMOTE0)
+	if (duty < BABY_PIN_PROMOTE0 || (!plain && !is_lat_cri(tctx)))
 		return;
 	if (READ_ONCE(pin_game_tgid) != (u32)p->tgid) {
 		if (tctx->pin_streak >= BABY_PIN_STREAK_NEED)
@@ -923,6 +931,37 @@ static __noinline bool pin_pid_active(u32 pid)
 }
 
 /*
+ * Park @p in one of @cpu's two seats. The full scheduler orders its
+ * seats by deadline and counts what they hold, and a queue takes either
+ * ordered or unordered insertions, never both. Plain mode leaves the
+ * seats to the pin and fills them in arrival order.
+ */
+static __always_inline void pin_seat_insert(struct task_struct *p,
+					    struct task_ctx *tctx, u32 lane,
+					    s32 cpu, u64 slice, u64 enq_flags,
+					    u64 now)
+{
+	u32 idx = (u32)cpu & (BABY_MAX_CPUS - 1);
+	u64 dsq = lane ? fl_cpu2dsq(cpu) : cpu2dsq(cpu);
+
+	/*
+	 * The seat's rescue clock is seeded before the insert: a zero
+	 * clock is unrescuable, and the timer must never pair an old
+	 * clock with a fresh arrival.
+	 */
+	if (!scx_bpf_dsq_nr_queued(dsq))
+		WRITE_ONCE(seat_service_at[lane & 1][idx], now);
+
+	if (plain) {
+		scx_bpf_dsq_insert(p, dsq, slice, enq_flags);
+		return;
+	}
+	baby_insert_vtime(p, tctx, dsq, slice, tctx->deadline, enq_flags,
+			  baby_tag(0, lane & 1, idx));
+	WRITE_ONCE(seat_used[lane & 1][idx], 1);
+}
+
+/*
  * Place a pinned arrival on its home CPU, ahead of every shared queue:
  * an idle home takes it directly, a home that runs a cuttable task is
  * preempted, and anything else parks in the home's own seat, whose
@@ -937,7 +976,7 @@ __hidden __noinline bool pin_enqueue_pinned(struct task_struct *p,
 	struct pin_slot *slot;
 	bool is_running = scx_bpf_task_running(p);
 	bool cuttable;
-	u64 slice = tctx ? task_slice(tctx) : deadline_ns;
+	u64 slice = task_slice(tctx);
 	u32 key = 0, pid = (u32)p->pid;
 	s32 home;
 
@@ -978,14 +1017,9 @@ __hidden __noinline bool pin_enqueue_pinned(struct task_struct *p,
 	/*
 	 * The home runs a task this arrival must not displace (a pcpu
 	 * task, a peer pin, or nothing cuttable), so it parks in the
-	 * home's own seat and the kick is idle. The seat's rescue clock
-	 * is seeded before the insert: a zero clock is unrescuable, and
-	 * the timer must never pair an old clock with a fresh arrival.
+	 * home's own seat and the kick is idle.
 	 */
-	if (!scx_bpf_dsq_nr_queued(fl_cpu2dsq(home)))
-		WRITE_ONCE(seat_service_at[1][(u32)home & (BABY_MAX_CPUS - 1)],
-			   now);
-	scx_bpf_dsq_insert(p, fl_cpu2dsq(home), slice, enq_flags);
+	pin_seat_insert(p, tctx, 1, home, slice, enq_flags, now);
 	scx_bpf_kick_cpu(home, cuttable ? SCX_KICK_PREEMPT : SCX_KICK_IDLE);
 	return true;
 }
@@ -1033,10 +1067,9 @@ __hidden __noinline bool pin_wholly_shielded(const struct task_struct *p)
  * queue, so that is the one queue which always reaches it.
  */
 __hidden __noinline bool pin_stranded_enqueue(struct task_struct *p,
+					      struct task_ctx *tctx,
 					      u64 enq_flags, u64 now)
 {
-	struct task_ctx *tctx;
-	u64 slice;
 	s32 only;
 
 	if (!pin_wholly_shielded(p))
@@ -1048,12 +1081,7 @@ __hidden __noinline bool pin_stranded_enqueue(struct task_struct *p,
 	if ((u32)only >= nr_cpu_ids)
 		return false;
 
-	tctx = try_lookup_task_ctx(p);
-	slice = tctx ? task_slice(tctx) : deadline_ns;
-	if (!scx_bpf_dsq_nr_queued(cpu2dsq(only)))
-		WRITE_ONCE(seat_service_at[0][(u32)only & (BABY_MAX_CPUS - 1)],
-			   now);
-	scx_bpf_dsq_insert(p, cpu2dsq(only), slice, enq_flags);
+	pin_seat_insert(p, tctx, 0, only, task_slice(tctx), enq_flags, now);
 	scx_bpf_kick_cpu(only, SCX_KICK_IDLE);
 	return true;
 }

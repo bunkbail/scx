@@ -361,18 +361,18 @@ struct Opts {
     #[clap(long, default_value = "20000")]
     vtime_lag_us: u64,
 
-    /// Explicit opt-in for the native SMT-pair pin on the
-    /// --plain-vtime queue: the two busiest threads of one process each
-    /// keep a physical core to themselves, so a game's render and
-    /// submission threads do not wait behind helpers on their cores.
-    /// --game and --profile gaming already arm it; --no-game-pin
-    /// clears it again.
+    /// Arm the SMT-pair game pin: the two busiest threads of one process
+    /// each keep a physical core to themselves, so a game's render and
+    /// submission threads do not share a core with their helpers. On the
+    /// default profile the gaming queue runs while a thread is pinned.
+    /// --game arms the pin, and so does the default profile on a machine
+    /// whose cores are SMT pairs of one tier. This asks for it on other
+    /// machines and on --plain-vtime.
     #[clap(long, action = clap::ArgAction::SetTrue)]
     game_pin: bool,
 
-    /// Disable the SMT-pair game pin even under --game or --profile
-    /// gaming. The pin is an overlay on the plain virtual-time queue,
-    /// so this has no effect on a run that never reaches that queue.
+    /// Never pin. Under --game the gaming queue runs without the pin, and
+    /// the default profile never switches to that queue.
     #[clap(long, action = clap::ArgAction::SetTrue, conflicts_with = "game_pin")]
     no_game_pin: bool,
 
@@ -432,8 +432,9 @@ struct Opts {
 /// The base slice and the plain-family rodata the options resolve to.
 ///
 /// `gaming` selects `--plain-vtime` on an 800us slice and arms the game
-/// pin. Every other profile keeps the throughput dispatch and the
-/// 1180us slice untouched, with the pin off.
+/// pin. The default profile keeps the throughput dispatch and the 1180us
+/// slice, and with `game_auto` set it switches to the gaming queue and
+/// `game_slice_ns` for as long as the pin is held.
 struct Mode {
     gaming: bool,
     deadline_us: u64,
@@ -442,6 +443,8 @@ struct Mode {
     plain_wake: bool,
     plain_vtime: bool,
     game_pin: bool,
+    game_auto: bool,
+    game_slice_ns: u64,
     pin_grace_ns: u64,
     pin_max: u32,
     stats: bool,
@@ -452,7 +455,9 @@ const DEADLINE_US_DEFAULT: u64 = 1180;
 const DEADLINE_US_GAMING: u64 = 800;
 
 impl Mode {
-    fn from_opts(opts: &Opts) -> Self {
+    /// `paired` is whether the machine is one the default profile arms
+    /// the pin on by itself (see `pin_by_default()`).
+    fn from_opts(opts: &Opts, paired: bool) -> Self {
         let gaming = opts.game || opts.profile == "gaming";
         let deadline_us = opts.deadline_us.unwrap_or(if gaming {
             DEADLINE_US_GAMING
@@ -462,21 +467,23 @@ impl Mode {
 
         /*
          * Each plain variant implies --plain, and --plain-wake and
-         * --plain-vtime both imply --plain-1x. The game pin is an
-         * overlay on the plain virtual-time queue only: without it
-         * every pin branch stays dead in the BPF program.
+         * --plain-vtime both imply --plain-1x.
          *
-         * Gaming arms the pin, --no-game-pin clears it, and an explicit
-         * --game-pin still arms it on --plain-vtime. The gate is
-         * plain_vtime rather than plain, so --plain, --plain-1x and
-         * --plain-wake, which never select the virtual-time queue,
-         * stay pin-free. That is the queue the warning names and the
-         * README describes.
+         * The game pin runs in two places. Under the gaming profile it
+         * is an overlay on the plain virtual-time queue, which an
+         * explicit --game-pin can also ask for on a bare --plain-vtime.
+         * Under the default profile it drives game mode: the lanes run
+         * until a game thread claims a core, and the gaming queue runs
+         * for as long as it holds one. That is armed by itself on a
+         * machine whose cores are SMT pairs of one tier, and by
+         * --game-pin anywhere else. --no-game-pin clears both, and the
+         * plain modes without the virtual-time queue never have it.
          */
         let plain_vtime = opts.plain_vtime || gaming;
         let plain_1x = opts.plain_1x || opts.plain_wake || plain_vtime;
         let plain = opts.plain || plain_1x;
-        let game_pin = !opts.no_game_pin && (gaming || opts.game_pin) && plain_vtime;
+        let game_auto = !opts.no_game_pin && !plain && (opts.game_pin || paired);
+        let game_pin = game_auto || (!opts.no_game_pin && plain_vtime && (gaming || opts.game_pin));
 
         Self {
             gaming,
@@ -486,6 +493,12 @@ impl Mode {
             plain_wake: opts.plain_wake,
             plain_vtime,
             game_pin,
+            game_auto,
+            game_slice_ns: if game_auto {
+                deadline_us.min(DEADLINE_US_GAMING) * 1000
+            } else {
+                0
+            },
             /*
              * The pin's knobs are rodata the BPF side reads only when
              * game_pin holds. Publish the resolved values: with the pin
@@ -509,6 +522,27 @@ impl Mode {
             stats: opts.stats.is_some(),
         }
     }
+}
+
+/// The least number of physical cores the default profile gives one of
+/// up to a game thread without being asked. Below it a whole core is too
+/// large a share of the machine.
+const PIN_BY_DEFAULT_MIN_CORES: usize = 4;
+
+/// Whether the default profile arms the game pin on this machine: every
+/// core is an SMT pair and all of them are of one tier. Without SMT there
+/// is no sibling to keep clear, and on a hybrid machine the tier placement
+/// already decides where the busy thread goes.
+fn pin_by_default(topo: &Topology, classes: &CoreClasses) -> bool {
+    let mut threads: std::collections::HashMap<(usize, usize), usize> =
+        std::collections::HashMap::new();
+    for cpu in topo.all_cpus.values() {
+        *threads.entry((cpu.node_id, cpu.core_id)).or_default() += 1;
+    }
+    classes.little.is_empty()
+        && classes.lp.is_empty()
+        && threads.len() >= PIN_BY_DEFAULT_MIN_CORES
+        && threads.values().all(|&n| n >= 2)
 }
 
 /// Whether a file descriptor's target is a GPU device node.
@@ -605,11 +639,12 @@ fn publish_mode(ro: &mut bpf_skel::types::rodata, mode: &Mode) {
     ro.plain_wake = mode.plain_wake;
     ro.plain_vtime = mode.plain_vtime;
     /*
-     * Gaming arms the pin; --no-game-pin or a run that never selects the
-     * plain virtual-time queue clears it. The BPF branches below it are
-     * verifier-pruned when it is off.
+     * The BPF branches below the pin and below game mode are
+     * verifier-pruned when they are off.
      */
     ro.game_pin = mode.game_pin;
+    ro.game_auto = mode.game_auto;
+    ro.game_slice_ns = mode.game_slice_ns;
     ro.pin_grace_ns = mode.pin_grace_ns;
     ro.pin_max = mode.pin_max;
     /*
@@ -743,7 +778,7 @@ impl<'a> Scheduler<'a> {
 
         // Override default BPF scheduling parameters.
         let rodata = skel.maps.rodata_data.as_mut().unwrap();
-        let mode = Mode::from_opts(opts);
+        let mode = Mode::from_opts(opts, pin_by_default(&topo, &classes));
         publish_mode(rodata, &mode);
 
         // Topology counts are rodata: the verifier folds every bound
@@ -827,9 +862,14 @@ impl<'a> Scheduler<'a> {
         }
         if mode.game_pin {
             info!(
-                "game pin: {} slot(s), grace {}us",
+                "game pin: {} slot(s), grace {}us{}",
                 mode.pin_max,
-                mode.pin_grace_ns / 1000
+                mode.pin_grace_ns / 1000,
+                if mode.game_auto {
+                    ", gaming queue while it is held"
+                } else {
+                    ""
+                }
             );
         }
 
@@ -1133,17 +1173,17 @@ fn main() -> Result<()> {
         simplelog::ColorChoice::Auto,
     )?;
 
-    let mode = Mode::from_opts(&opts);
+    let mode = Mode::from_opts(&opts, false);
     if mode.deadline_us > 10_000 {
         warn!(
             "-d {}us is above 10ms: the tick is the only preemption source for a full slice",
             mode.deadline_us
         );
     }
-    if opts.game_pin && !mode.plain_vtime {
+    if opts.game_pin && !mode.game_pin {
         warn!(
-            "--game-pin needs the plain virtual-time queue (--game or \
-             --plain-vtime), ignoring it"
+            "--game-pin works on the default profile, --game and \
+             --plain-vtime, not on the other plain modes: ignoring it"
         );
     }
 
@@ -1349,23 +1389,30 @@ mod tests {
     /// the default profile resolves to exactly what it did before.
     #[test]
     fn game_selects_plain_vtime_on_the_800us_slice() {
-        let game = Mode::from_opts(&Opts::try_parse_from(["scx_baby", "--game"]).unwrap());
+        let game = Mode::from_opts(
+            &Opts::try_parse_from(["scx_baby", "--game"]).unwrap(),
+            false,
+        );
         assert!(game.gaming);
         assert!(game.plain && game.plain_1x && game.plain_vtime);
         assert!(!game.plain_wake);
         assert_eq!(game.deadline_us, 800);
 
-        let alias =
-            Mode::from_opts(&Opts::try_parse_from(["scx_baby", "--profile", "gaming"]).unwrap());
+        let alias = Mode::from_opts(
+            &Opts::try_parse_from(["scx_baby", "--profile", "gaming"]).unwrap(),
+            false,
+        );
         assert!(alias.gaming && alias.plain_vtime);
         assert_eq!(alias.deadline_us, 800);
 
-        let explicit =
-            Mode::from_opts(&Opts::try_parse_from(["scx_baby", "--game", "-d", "1000"]).unwrap());
+        let explicit = Mode::from_opts(
+            &Opts::try_parse_from(["scx_baby", "--game", "-d", "1000"]).unwrap(),
+            false,
+        );
         assert!(explicit.plain_vtime);
         assert_eq!(explicit.deadline_us, 1000);
 
-        let default = Mode::from_opts(&Opts::try_parse_from(["scx_baby"]).unwrap());
+        let default = Mode::from_opts(&Opts::try_parse_from(["scx_baby"]).unwrap(), false);
         assert!(!default.gaming);
         assert!(!default.plain && !default.plain_1x);
         assert!(!default.plain_wake && !default.plain_vtime);
@@ -1373,6 +1420,7 @@ mod tests {
 
         let bench = Mode::from_opts(
             &Opts::try_parse_from(["scx_baby", "--plain-vtime", "-d", "800"]).unwrap(),
+            false,
         );
         assert!(!bench.gaming);
         assert!(bench.plain_vtime);
@@ -1384,14 +1432,19 @@ mod tests {
     /// profile production runs.
     #[test]
     fn stats_resolves_from_the_flag_into_the_mode() {
-        let default = Mode::from_opts(&Opts::try_parse_from(["scx_baby"]).unwrap());
+        let default = Mode::from_opts(&Opts::try_parse_from(["scx_baby"]).unwrap(), false);
         assert!(!default.stats);
 
-        let on = Mode::from_opts(&Opts::try_parse_from(["scx_baby", "--stats", "1"]).unwrap());
+        let on = Mode::from_opts(
+            &Opts::try_parse_from(["scx_baby", "--stats", "1"]).unwrap(),
+            false,
+        );
         assert!(on.stats);
 
-        let game =
-            Mode::from_opts(&Opts::try_parse_from(["scx_baby", "--game", "--stats", "1"]).unwrap());
+        let game = Mode::from_opts(
+            &Opts::try_parse_from(["scx_baby", "--game", "--stats", "1"]).unwrap(),
+            false,
+        );
         assert!(game.stats && game.gaming && game.plain_vtime);
         assert_eq!(game.deadline_us, 800);
     }
@@ -1448,75 +1501,74 @@ mod tests {
     }
 
     /// The pin state a case expects: (gaming, plain, plain_1x,
-    /// plain_vtime, game_pin, deadline_us, pin_grace_ns, pin_max).
-    type PinExpect = (bool, bool, bool, bool, bool, u64, u64, u32);
+    /// plain_vtime, game_pin, game_auto, deadline_us, pin_grace_ns,
+    /// pin_max).
+    type PinExpect = (bool, bool, bool, bool, bool, bool, u64, u64, u32);
 
     /*
      * The pin resolves from the profile and the queue: --game and
-     * --profile gaming arm it, --no-game-pin clears it, an explicit
-     * --game-pin still arms it on --plain-vtime, and a run outside the
-     * plain virtual-time queue stays off whatever the flags say. The
-     * last two cases pin that boundary: --plain-wake alone never
-     * selects the virtual-time queue, and --game --plain-wake does,
-     * which makes it a pin-on shape the verifier gate has to load. The
-     * knobs are rodata the BPF side reads only when the pin is on, so
-     * they publish zero whenever it is off: a default run's rodata is
-     * inert field by field, not only through the verifier pruning the
-     * branches.
+     * --profile gaming arm it, --no-game-pin clears it, and an explicit
+     * --game-pin arms it on --plain-vtime and, as game mode, on the
+     * default profile. The plain modes without the virtual-time queue
+     * stay off whatever the flags say, and --game --plain-wake selects
+     * that queue, which makes it a pin-on shape the verifier gate has to
+     * load. The knobs are rodata the BPF side reads only when the pin is
+     * on, so they publish zero whenever it is off.
      */
     #[test]
     fn game_pin_resolves_from_the_profile_and_the_plain_queue() {
         // argv, then the expected PinExpect fields.
         let cases: &[(&[&str], PinExpect)] = &[
-            (&[], (false, false, false, false, false, 1180, 0, 0)),
+            (&[], (false, false, false, false, false, false, 1180, 0, 0)),
             (
                 &["--game"],
-                (true, true, true, true, true, 800, 20_000_000, 2),
+                (true, true, true, true, true, false, 800, 20_000_000, 2),
             ),
             (
                 &["--profile", "gaming"],
-                (true, true, true, true, true, 800, 20_000_000, 2),
+                (true, true, true, true, true, false, 800, 20_000_000, 2),
             ),
             (
                 &["--game", "--no-game-pin"],
-                (true, true, true, true, false, 800, 0, 0),
+                (true, true, true, true, false, false, 800, 0, 0),
             ),
             (
                 &["--profile", "gaming", "--no-game-pin"],
-                (true, true, true, true, false, 800, 0, 0),
+                (true, true, true, true, false, false, 800, 0, 0),
             ),
             (
                 &["--plain-vtime"],
-                (false, true, true, true, false, 1180, 0, 0),
+                (false, true, true, true, false, false, 1180, 0, 0),
             ),
             (
                 &["--plain-vtime", "--game-pin"],
-                (false, true, true, true, true, 1180, 20_000_000, 2),
+                (false, true, true, true, true, false, 1180, 20_000_000, 2),
             ),
             (
                 &["--game-pin"],
-                (false, false, false, false, false, 1180, 0, 0),
+                (false, false, false, false, true, true, 1180, 20_000_000, 2),
             ),
             (
                 &["--plain-wake", "--game-pin"],
-                (false, true, true, false, false, 1180, 0, 0),
+                (false, true, true, false, false, false, 1180, 0, 0),
             ),
             (
                 &["--game", "--plain-wake"],
-                (true, true, true, true, true, 800, 20_000_000, 2),
+                (true, true, true, true, true, false, 800, 20_000_000, 2),
             ),
         ];
 
         for (args, want) in cases {
             let mut argv = vec!["scx_baby"];
             argv.extend_from_slice(args);
-            let mode = Mode::from_opts(&Opts::try_parse_from(&argv).unwrap());
+            let mode = Mode::from_opts(&Opts::try_parse_from(&argv).unwrap(), false);
             let got = (
                 mode.gaming,
                 mode.plain,
                 mode.plain_1x,
                 mode.plain_vtime,
                 mode.game_pin,
+                mode.game_auto,
                 mode.deadline_us,
                 mode.pin_grace_ns,
                 mode.pin_max,
@@ -1526,6 +1578,38 @@ mod tests {
         }
 
         assert!(Opts::try_parse_from(["scx_baby", "--game-pin", "--no-game-pin"]).is_err());
+    }
+
+    /// Game mode is the default profile's alone: a machine that arms it
+    /// by itself changes nothing for the other profiles, and the slice it
+    /// runs on is the gaming one unless the user asked for a shorter one.
+    #[test]
+    fn game_mode_arms_itself_on_the_default_profile_only() {
+        let mode = |args: &[&str]| {
+            let argv = std::iter::once(&"scx_baby").chain(args);
+            Mode::from_opts(&Opts::try_parse_from(argv).unwrap(), true)
+        };
+
+        let default = mode(&[]);
+        assert!(default.game_auto && default.game_pin && !default.plain);
+        assert_eq!(
+            (default.deadline_us, default.game_slice_ns),
+            (1180, 800_000)
+        );
+        assert_eq!(mode(&["-d", "500"]).game_slice_ns, 500_000);
+
+        let off = mode(&["--no-game-pin"]);
+        assert!(!off.game_auto && !off.game_pin);
+        assert_eq!(
+            (off.game_slice_ns, off.pin_grace_ns, off.pin_max),
+            (0, 0, 0)
+        );
+
+        for args in [["--game"], ["--plain"], ["--plain-1x"], ["--plain-vtime"]] {
+            assert!(!mode(&args).game_auto, "{args:?}");
+        }
+        assert!(mode(&["--game"]).game_pin);
+        assert!(!mode(&["--plain-vtime"]).game_pin);
     }
 
     /// The seat guard is the default profile's alone, and the BPF side
@@ -1552,7 +1636,7 @@ mod tests {
         for args in cases {
             let mut argv = vec!["scx_baby"];
             argv.extend_from_slice(args);
-            let mode = Mode::from_opts(&Opts::try_parse_from(&argv).unwrap());
+            let mode = Mode::from_opts(&Opts::try_parse_from(&argv).unwrap(), false);
 
             assert_eq!(!mode.plain && !mode.gaming, !mode.plain, "{args:?}");
             assert!(
@@ -1906,7 +1990,7 @@ mod tests {
         let mut argv = vec!["scx_baby"];
         argv.extend(args.split_whitespace());
         let opts = Opts::try_parse_from(&argv)?;
-        let mode = Mode::from_opts(&opts);
+        let mode = Mode::from_opts(&opts, false);
         let ro = skel.maps.rodata_data.as_mut().unwrap();
         publish_mode(ro, &mode);
         /* -2 (off), -1 (auto) and a fixed level each verify differently. */
@@ -2016,7 +2100,7 @@ mod tests {
         let mut log = VerifierLog::from_env();
         /*
          * Every tuple Mode::from_opts can produce, named by the argv
-         * that produces it. Eighteen shapes x three widths: a reachable
+         * that produces it, at three widths: a reachable
          * combination that is missing here is a load the verifier
          * never sees. The stats pair arms the instrument no profile
          * tuple resolves, and the four frequency-level rows publish
@@ -2035,6 +2119,11 @@ mod tests {
         for (shape, args) in [
             /* default */
             ("default", ""),
+            /* The default profile with game mode armed. */
+            ("--game-pin", "--game-pin"),
+            ("game-pin+stats", "--game-pin --stats 1"),
+            ("game-pin+pin1", "--game-pin --pin-max 1"),
+            ("game-pin+p_off", "--game-pin -p -2"),
             ("--plain", "--plain"),
             ("--plain-1x", "--plain-1x"),
             ("--plain-wake", "--plain-wake"),
@@ -2141,8 +2230,10 @@ mod tests {
             let nr_cpus = topo.llc.len();
             for (profile, args) in [
                 ("default", ""),
+                ("--game-pin", "--game-pin"),
                 ("--game", "--game"),
                 ("default+stats", "--stats 1"),
+                ("--game-pin+stats", "--game-pin --stats 1"),
                 ("--game+stats", "--game --stats 1"),
             ] {
                 let label = format!("{shape} {profile}");

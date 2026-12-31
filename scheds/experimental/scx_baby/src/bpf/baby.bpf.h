@@ -82,6 +82,11 @@ static __always_inline u64 fl_node2dsq(s32 node)
 	return BABY_FL_NODE_DSQ_BASE + node;
 }
 
+static __always_inline u64 game_node2dsq(s32 node)
+{
+	return BABY_GAME_NODE_DSQ_BASE + node;
+}
+
 /*
  * Scheduling constants, carried over from the original bs.c.
  *
@@ -180,6 +185,30 @@ extern const volatile bool plain_vtime;
 extern const volatile u64 vtime_lag_ns;
 
 /*
+ * The default profile's game mode (game_auto). While the game pin holds
+ * a core, the full scheduler steps aside and the machine runs the gaming
+ * profile's queue: one virtual-time queue per node on the gaming slice.
+ * A machine that has a game on it wants its helper threads served in
+ * order by whichever CPU frees up first; the seats and the lanes trade
+ * that order for warmth and wake latency, which is the right trade for
+ * everything else. When the pin lets go the lanes take over again.
+ *
+ * The two modes key their queues on different clocks, so the gaming
+ * queue has its own DSQ and neither mode inserts into the other's. What
+ * a switch leaves behind is served first by the mode that follows.
+ *
+ * game_auto is never set together with a plain flag.
+ */
+extern const volatile bool game_auto;
+extern const volatile u64 game_slice_ns;
+extern u32 pin_shield_n;
+
+static __always_inline bool game_mode(void)
+{
+	return game_auto && READ_ONCE(pin_shield_n);
+}
+
+/*
  * The largest run one stop may charge: a task renewed in place
  * accumulates across the renewals, and the weight division multiplies
  * by a hundred before it divides. The tick projects the same charge
@@ -218,6 +247,8 @@ _Static_assert(BABY_CPU_DSQ_BASE + BABY_MAX_CPUS <= BABY_FL_CPU_DSQ_BASE,
 	       "per-CPU DSQ id space overlaps the fast-lane seats");
 _Static_assert(BABY_FL_NODE_DSQ_BASE + BABY_MAX_NODES <= BABY_CPU_DSQ_BASE,
 	       "per-node DSQ id space overlaps the bulk seats");
+_Static_assert(BABY_FL_CPU_DSQ_BASE + BABY_MAX_CPUS <= BABY_GAME_NODE_DSQ_BASE,
+	       "per-CPU DSQ id space overlaps the game-mode queues");
 
 /*
  * Exit information (defined by UEI_DEFINE in util.bpf.c).
@@ -497,6 +528,9 @@ static __always_inline bool is_foreground(const struct task_ctx *tctx)
  */
 static __always_inline u64 task_slice(const struct task_ctx *tctx)
 {
+	if (game_mode())
+		return game_slice_ns;
+
 	return !plain_1x && is_foreground(tctx) ? 4 * deadline_ns :
 						  deadline_ns;
 }

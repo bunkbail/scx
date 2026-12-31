@@ -175,8 +175,58 @@ static __noinline bool pull_remote_node(s32 node, u64 now)
 				node_after_move(0, nidx, now);
 			return true;
 		}
+		if (game_auto &&
+		    (depth = scx_bpf_dsq_nr_queued(game_node2dsq(n))) > 0 &&
+		    backlog_deep((u64)depth) &&
+		    scx_bpf_dsq_move_to_local(game_node2dsq(n), 0))
+			return true;
 	}
 
+	return false;
+}
+
+/*
+ * Pull the first task of @dsq that a shielded @cpu may run, provided it
+ * can run nowhere else. It must take that very task: a plain pull pops
+ * queue position 0, which may be one this CPU cannot run or should not.
+ */
+static __noinline bool pull_stranded(u64 dsq, s32 cpu)
+{
+	struct task_struct *head, *q;
+
+	head = dsq_peek_allowed(dsq, cpu);
+	if (!head || !(is_pcpu_task(head) || pin_wholly_shielded(head)))
+		return false;
+
+	bpf_for_each(scx_dsq, q, dsq, 0) {
+		if (q != head)
+			continue;
+		return scx_bpf_dsq_move(BPF_FOR_EACH_ITER, q, SCX_DSQ_LOCAL, 0);
+	}
+	return false;
+}
+
+/*
+ * Serve what the lanes left behind when game mode took over: the two
+ * node queues of the full scheduler. Their arrivals predate everything
+ * in the game queue, and nothing joins them while the mode lasts.
+ */
+static __noinline bool drain_lanes(s32 node, u64 now)
+{
+	u32 nidx = (u32)node & (BABY_NODE_CLOCK_NR - 1);
+
+	if (READ_ONCE(node_pending[1][nidx]) &&
+	    scx_bpf_dsq_nr_queued(fl_node2dsq(node)) > 0 &&
+	    scx_bpf_dsq_move_to_local(fl_node2dsq(node), 0)) {
+		fast_node_after_move(nidx, now);
+		return true;
+	}
+	if (READ_ONCE(node_pending[0][nidx]) &&
+	    scx_bpf_dsq_nr_queued(node) > 0 &&
+	    scx_bpf_dsq_move_to_local(node, 0)) {
+		node_after_move(0, nidx, now);
+		return true;
+	}
 	return false;
 }
 
@@ -229,7 +279,8 @@ void BPF_STRUCT_OPS(baby_dispatch, s32 cpu, struct task_struct *prev)
 	 * the CPU with a renewed deadline, which is the same rotation the
 	 * full dispatcher performs without any of its placement rules.
 	 */
-	if (plain) {
+	if (plain || game_mode()) {
+		u64 shared = game_auto ? game_node2dsq(node) : (u64)node;
 		bool pinned = false;
 
 		/*
@@ -244,15 +295,15 @@ void BPF_STRUCT_OPS(baby_dispatch, s32 cpu, struct task_struct *prev)
 		 */
 		if (game_pin) {
 			if (scx_bpf_dsq_move_to_local(fl_cpu2dsq(cpu), 0)) {
-				seat_service_at[1][idx] = now;
+				seat_after_move(1, idx, fl_cpu2dsq(cpu), now);
 				return;
 			}
 			if (scx_bpf_dsq_move_to_local(cpu2dsq(cpu), 0)) {
-				seat_service_at[0][idx] = now;
+				seat_after_move(0, idx, cpu2dsq(cpu), now);
 				return;
 			}
 			if (!READ_ONCE(pin_shield_n)) {
-				if (scx_bpf_dsq_move_to_local(node, 0))
+				if (scx_bpf_dsq_move_to_local(shared, 0))
 					return;
 			} else {
 				/*
@@ -264,34 +315,22 @@ void BPF_STRUCT_OPS(baby_dispatch, s32 cpu, struct task_struct *prev)
 					 pin_owns_cpu(cpu, prev);
 				if (!pinned) {
 					if (is_cpu_shielded(cpu, now)) {
-						struct task_struct *head, *q;
-
-						need_running = false;
 						/*
 						 * A shielded CPU still serves a
 						 * task that can run nowhere
-						 * else, and it must take THAT
-						 * task: a plain pull pops queue
-						 * position 0, which may be a
-						 * task this CPU cannot run.
+						 * else.
 						 */
-						head = dsq_peek_allowed(node,
-									cpu);
-						if (head && (is_pcpu_task(head) ||
-							     pin_wholly_shielded(head))) {
-							bpf_for_each(scx_dsq, q, node, 0) {
-								if (q != head)
-									continue;
-								if (scx_bpf_dsq_move(
-								    BPF_FOR_EACH_ITER,
-								    q,
-								    SCX_DSQ_LOCAL, 0))
-									return;
-								break;
-							}
-						}
-					} else if (scx_bpf_dsq_move_to_local(
-							   node, 0)) {
+						need_running = false;
+						if (pull_stranded(shared, cpu) ||
+						    (game_auto &&
+						     (pull_stranded(fl_node2dsq(node),
+								    cpu) ||
+						      pull_stranded(node, cpu))))
+							return;
+					} else if ((game_auto &&
+						    drain_lanes(node, now)) ||
+						   scx_bpf_dsq_move_to_local(
+							   shared, 0)) {
 						return;
 					}
 				}
@@ -307,7 +346,7 @@ void BPF_STRUCT_OPS(baby_dispatch, s32 cpu, struct task_struct *prev)
 		 * to the same half core. A game-pinned prev is exempt: the
 		 * core is held for it.
 		 */
-		if (plain_vtime && need_running && !pinned &&
+		if ((plain_vtime || game_auto) && need_running && !pinned &&
 		    !is_pcpu_task(prev) && cpu_smt_shared(cpu))
 			need_running = false;
 
@@ -347,6 +386,19 @@ void BPF_STRUCT_OPS(baby_dispatch, s32 cpu, struct task_struct *prev)
 		scx_bpf_task_set_slice(prev,
 				       tctx ? task_slice(tctx) : deadline_ns);
 		return;
+	}
+
+	/* The same in the other direction: what game mode left behind. */
+	if (game_auto && READ_ONCE(game_dsq_used[nidx])) {
+		u64 game_dsq = game_node2dsq(node);
+
+		if (scx_bpf_dsq_move_to_local(game_dsq, 0))
+			return;
+		if (!scx_bpf_dsq_nr_queued(game_dsq)) {
+			WRITE_ONCE(game_dsq_used[nidx], 0);
+			if (scx_bpf_dsq_nr_queued(game_dsq))
+				WRITE_ONCE(game_dsq_used[nidx], 1);
+		}
 	}
 
 	if (stats_enabled)
@@ -699,6 +751,9 @@ void BPF_STRUCT_OPS(baby_dispatch, s32 cpu, struct task_struct *prev)
 			node_after_move(0, nidx, now);
 			return;
 		}
+		if (game_auto &&
+		    scx_bpf_dsq_move_to_local(game_node2dsq(node), 0))
+			return;
 		/*
 		 * Seat steal (seat guard): the enqueue path parks a warm
 		 * arrival on a CPU's own seat, and only that CPU pulls
